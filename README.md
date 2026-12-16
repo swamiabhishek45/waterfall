@@ -97,9 +97,11 @@ Logs: `~/.local/share/waterfall/waterfall.log` (Linux), `%LOCALAPPDATA%\waterfal
 
 ## Voice
 
-`pip install -e .[voice]`, download a [Vosk](https://alphacephei.com/vosk/models) model (e.g.
-`vosk-model-small-en-us-0.15`) and choose its folder in Settings. Click the microphone on the command bar and
-speak; a short pause sends the instruction. "Speak replies" reads the model's `say` lines aloud (`spd-say` /
+`pip install -e .[voice]`, then download a [Vosk](https://alphacephei.com/vosk/models) model (e.g.
+`vosk-model-small-en-us-0.15`, 40 MB) and unzip it into `~/.local/share/waterfall/vosk-model/` (found
+automatically) or choose its folder in Settings. Recognition runs offline. On Linux the microphone is read with
+`pw-record` (PipeWire) or `arecord` (ALSA); on Windows with sounddevice. Click the microphone on the command bar
+and speak; a short pause sends the instruction. "Speak replies" reads the model's `say` lines aloud (`spd-say` /
 `espeak-ng` on Linux, the built-in voice on Windows).
 
 ## Layout

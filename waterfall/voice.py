@@ -1,5 +1,6 @@
-"""Voice: offline speech-to-text with Vosk (optional: `pip install vosk sounddevice` and a model folder from
-alphacephei.com/vosk/models), and replies read aloud with the system's speech tool."""
+"""Voice: offline speech-to-text with Vosk (optional: `pip install vosk` and a model folder from
+alphacephei.com/vosk/models), and replies read aloud with the system's speech tool. The microphone is read
+with PipeWire's or ALSA's recorder on Linux, or with sounddevice (PortAudio) elsewhere."""
 from __future__ import annotations
 
 import json
@@ -33,11 +34,40 @@ def find_model(configured: str) -> Optional[str]:
     return None
 
 
+RATE = 16000
+# Commands that write raw 16 kHz mono s16le microphone audio to stdout, in order of preference.
+RECORDERS = [
+    ["pw-record", "--rate", str(RATE), "--channels", "1", "--format", "s16", "-"],
+    ["arecord", "-q", "-f", "S16_LE", "-r", str(RATE), "-c", "1", "-t", "raw"],
+]
+
+
+def recorder_command() -> Optional[list]:
+    if not sys.platform.startswith("linux"):
+        return None
+    for cmd in RECORDERS:
+        if shutil.which(cmd[0]):
+            return cmd
+    return None
+
+
+def _has_sounddevice() -> bool:
+    try:
+        import importlib
+        importlib.import_module("sounddevice")  # raises OSError when the PortAudio library is missing
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def availability(configured: str) -> tuple:
     """(available, reason when not)."""
     import importlib.util
-    if importlib.util.find_spec("vosk") is None or importlib.util.find_spec("sounddevice") is None:
-        return False, "Voice input needs the vosk and sounddevice packages (pip install vosk sounddevice)"
+    if importlib.util.find_spec("vosk") is None:
+        return False, "Voice input needs the vosk package (pip install vosk)"
+    if recorder_command() is None and not _has_sounddevice():
+        return False, ("Voice input can't reach the microphone: install pw-record or arecord (Linux), "
+                       "or pip install sounddevice")
     if find_model(configured) is None:
         return False, "Voice input needs a Vosk model: download one from alphacephei.com/vosk/models and set it in Settings"
     return True, ""
@@ -72,57 +102,95 @@ class SpeechListener:
     def stop(self) -> None:
         self._stop.set()
 
+    def _audio_source(self, audio: "queue.Queue[bytes]"):
+        """Starts the microphone; returns a function that stops it."""
+        cmd = recorder_command()
+        if cmd is not None:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL)
+
+            def pump():
+                while True:
+                    chunk = proc.stdout.read(4000)
+                    if not chunk:
+                        break
+                    audio.put(chunk)
+                err = (proc.stderr.read() or b"").decode("utf-8", "replace").strip()
+                if proc.poll() not in (None, 0, -15) and not self._stop.is_set():
+                    audio.put(RuntimeError(f"{cmd[0]} stopped: {err[:200] or 'no microphone?'}"))
+
+            threading.Thread(target=pump, name="waterfall-mic", daemon=True).start()
+
+            def stop():
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(1)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+            return stop
+        import sounddevice as sd
+        stream = sd.RawInputStream(samplerate=RATE, blocksize=4000, dtype="int16", channels=1,
+                                   callback=lambda indata, frames, t, status: audio.put(bytes(indata)))
+        stream.start()
+
+        def stop_stream():
+            stream.stop()
+            stream.close()
+        return stop_stream
+
     def _run(self) -> None:
+        stop_audio = None
         try:
-            import sounddevice as sd
+            import array
+
             import vosk
             vosk.SetLogLevel(-1)
             if self._model is None:
                 self._model = vosk.Model(self.model_path)
-            rate = 16000
-            rec = vosk.KaldiRecognizer(self._model, rate)
-            audio: "queue.Queue[bytes]" = queue.Queue()
-
-            def callback(indata, frames, t, status):
-                audio.put(bytes(indata))
-
+            rec = vosk.KaldiRecognizer(self._model, RATE)
+            audio: "queue.Queue" = queue.Queue()
+            stop_audio = self._audio_source(audio)
             last_speech = None
             text_so_far = ""
-            with sd.RawInputStream(samplerate=rate, blocksize=4000, dtype="int16", channels=1, callback=callback):
-                while not self._stop.is_set():
-                    try:
-                        data = audio.get(timeout=0.2)
-                    except queue.Empty:
-                        data = b""
-                    if data:
-                        import array
-                        samples = array.array("h", data)
-                        peak = max((abs(s) for s in samples), default=0) / 32768
-                        self.on_level(min(1.0, peak * 3))
-                        if rec.AcceptWaveform(data):
-                            part = json.loads(rec.Result()).get("text", "")
-                            if part:
-                                text_so_far = (text_so_far + " " + part).strip()
-                                last_speech = time.monotonic()
-                                self.on_partial(text_so_far)
-                        else:
-                            partial = json.loads(rec.PartialResult()).get("partial", "")
-                            if partial:
-                                last_speech = time.monotonic()
-                                self.on_partial((text_so_far + " " + partial).strip())
-                    if last_speech is not None and time.monotonic() - last_speech > self.commit_pause + 0.6:
-                        final = json.loads(rec.FinalResult()).get("text", "")
-                        text = (text_so_far + " " + final).strip()
-                        if text:
-                            self.on_commit(text)
-                        text_so_far = ""
-                        last_speech = None
-                        rec = vosk.KaldiRecognizer(self._model, rate)
-                        break
+            while not self._stop.is_set():
+                try:
+                    data = audio.get(timeout=0.2)
+                except queue.Empty:
+                    data = b""
+                if isinstance(data, Exception):
+                    raise data
+                if data:
+                    if len(data) % 2:
+                        data = data[:-1]
+                    samples = array.array("h", data)
+                    peak = max((abs(v) for v in samples), default=0) / 32768
+                    self.on_level(min(1.0, peak * 3))
+                    if rec.AcceptWaveform(data):
+                        part = json.loads(rec.Result()).get("text", "")
+                        if part:
+                            text_so_far = (text_so_far + " " + part).strip()
+                            last_speech = time.monotonic()
+                            self.on_partial(text_so_far)
+                    else:
+                        partial = json.loads(rec.PartialResult()).get("partial", "")
+                        if partial:
+                            last_speech = time.monotonic()
+                            self.on_partial((text_so_far + " " + partial).strip())
+                if last_speech is not None and time.monotonic() - last_speech > self.commit_pause + 0.6:
+                    final = json.loads(rec.FinalResult()).get("text", "")
+                    text = (text_so_far + " " + final).strip()
+                    if text:
+                        self.on_commit(text)
+                    break
         except Exception as e:  # noqa: BLE001
             log.warning("voice failed: %s", e)
             self.on_error(f"Voice input failed: {e}")
         finally:
+            if stop_audio is not None:
+                try:
+                    stop_audio()
+                except Exception:  # noqa: BLE001
+                    pass
             self.on_level(0.0)
 
 

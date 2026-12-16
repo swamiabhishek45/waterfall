@@ -21,7 +21,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-voice = ["vosk>=0.3.45", "sounddevice>=0.4"]
+voice = ["vosk>=0.3.45", "sounddevice>=0.4; sys_platform != 'linux'"]  # Linux records with pw-record / arecord
 dev = ["pytest>=8", "pyflakes>=3"]
 
 [project.scripts]
