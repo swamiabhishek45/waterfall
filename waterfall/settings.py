@@ -111,6 +111,8 @@ class AppSettings:
     custom_instructions: str = ""
     claude_path: str = ""
     voice_model_path: str = ""
+    voice_handsfree: bool = False  # the mic stays on; every sentence is an instruction
+    voice_wake_word: str = ""  # when set, only sentences starting with it are acted on
     voice_engine: str = "auto"  # auto (OpenAI when its key is set, else offline Vosk) | openai | vosk
     voice_commit_pause: float = 0.7
     speak_replies: bool = False

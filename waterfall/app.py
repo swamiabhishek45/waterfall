@@ -31,6 +31,11 @@ def prepare_qt_environment() -> None:
     if sys.platform.startswith("linux") and os.environ.get("WAYLAND_DISPLAY") and os.environ.get("DISPLAY"):
         os.environ.setdefault("QT_QPA_PLATFORM", "xcb")
     os.environ.setdefault("QT_ACCESSIBILITY", "0")  # Waterfall's own windows stay out of the tree it reads
+    # GNOME sets QT_ACCESSIBILITY=1; Qt then logs a harmless warning whenever a screen reader client asks it
+    # for something it doesn't implement.
+    rules = os.environ.get("QT_LOGGING_RULES", "")
+    if "qt.accessibility.atspi" not in rules:
+        os.environ["QT_LOGGING_RULES"] = ";".join(r for r in (rules, "qt.accessibility.atspi.warning=false") if r)
 
 
 class AgentThread:
@@ -368,6 +373,8 @@ class WaterfallApp:
         self._backend = backend_kind(self.settings.model)
         self.speaker = None
         self.listener = None
+        self.handsfree = None
+        self._handsfree_paused = False
         self._build_agent()
         self._build_ui()
         self._start_ipc()
@@ -423,6 +430,7 @@ class WaterfallApp:
             self.agent.settings_changed()
         self.bridge.call.emit(self._refresh_setup_hint)
         self.bridge.call.emit(self._refresh_voice)
+        self.bridge.call.emit(self._apply_handsfree)
 
     # MARK: UI
 
@@ -477,6 +485,7 @@ class WaterfallApp:
             for title, fn in ((f"Show {APP_NAME}", lambda: self.bar.show_bar(True)),
                               ("Stop task", lambda: self.agent_thread.call(self.agent.stop)),
                               ("New conversation", lambda: self.agent_thread.call(self.agent.new_conversation)),
+                              ("Hands-free listening on/off", self._toggle_handsfree_setting),
                               ("Settings…", self.show_settings),
                               (f"Quit {APP_NAME}", self.quit)):
                 a = QAction(title, menu)
@@ -489,6 +498,7 @@ class WaterfallApp:
             self._tray_menu = menu
 
         self._refresh_voice()
+        QTimer.singleShot(800, self._apply_handsfree)
         self._refresh_setup_hint()
         self.bar.show_bar(True)
         QTimer.singleShot(150, lambda: self.desktop.activate_own(APP_NAME))
@@ -715,6 +725,11 @@ class WaterfallApp:
         return self.speaker
 
     def _toggle_voice(self):
+        if self.settings.voice_handsfree:
+            # The mic button / Ctrl+Alt+V pause and resume hands-free listening.
+            self._handsfree_paused = not self._handsfree_paused
+            self._apply_handsfree()
+            return
         if self.listener is not None and self.listener.is_listening:
             self.listener.stop()
             self.bar.set_listening(False)
@@ -750,6 +765,71 @@ class WaterfallApp:
         self.listener.start()
         self.bar.set_listening(True)
         self.agent_thread.call(self._prewarm)
+
+    # MARK: Hands-free
+
+    def _apply_handsfree(self):
+        """Starts or stops hands-free listening to match the setting (Qt thread)."""
+        want = self.settings.voice_handsfree and not self._handsfree_paused
+        ok, why = self._voice_availability()
+        running = self.handsfree is not None and self.handsfree.is_listening
+        if want and ok and not running:
+            if self.listener is not None and self.listener.is_listening:
+                self.listener.stop()
+            from .handsfree import HandsFreeListener
+            from .voice import find_model
+            b = self.bridge
+            self.handsfree = HandsFreeListener(
+                self._voice_engine(), lambda: self.keys.get("openai"), find_model(self.settings.voice_model_path),
+                on_utterance=lambda t: b.call.emit(lambda: self._heard(t)),
+                on_partial=lambda t: b.call.emit(lambda: self.bar.set_live_transcript(t)),
+                on_speaking=lambda on: b.call.emit(lambda: self._user_speaking(on)),
+                on_error=lambda e: b.call.emit(lambda: self._handsfree_error(e)),
+                muted=lambda: self.speaker is not None and getattr(self.speaker, "is_speaking", False),
+                commit_pause=max(0.8, self.settings.voice_commit_pause))
+            self.handsfree.start()
+        elif not want and running:
+            self.handsfree.stop()
+        elif want and not ok:
+            self.bar.append("error", why)
+        self.bar.set_handsfree(want and ok, paused=self.settings.voice_handsfree and self._handsfree_paused)
+
+    def _toggle_handsfree_setting(self):
+        self._handsfree_paused = False
+        self.settings.update(voice_handsfree=not self.settings.voice_handsfree)
+
+    def _handsfree_error(self, e: str):
+        self.bar.append("error", e)
+        if self.handsfree is not None and not self.handsfree.is_listening:
+            self.bar.set_handsfree(False, paused=False)
+
+    def _user_speaking(self, on: bool):
+        if on and self.speaker is not None:
+            self.speaker.stop()
+        self.bar.set_listening(on)
+        if not on and self.bar.field.text() and not self.bar.panel_is_key:
+            self.bar.field.clear()
+
+    def _heard(self, text: str):
+        """A sentence from hands-free listening (Qt thread)."""
+        from .handsfree import confirmation_reply, is_stop_command, strip_wake_word
+        said = strip_wake_word(text, self.settings.voice_wake_word)
+        self.bar.field.clear()
+        if said is None or not said.strip():
+            return
+        if self.bar.confirmation is not None:
+            answer = confirmation_reply(said)
+            if answer is not None:
+                self.bar.append("user", said, is_steer=True)
+                self.agent_thread.call(self.ui.answer, answer)
+                return
+        if is_stop_command(said):
+            if self.bar.phase in Phase.BUSY:
+                self.bar.append("user", said, is_steer=True)
+                self.agent_thread.call(self.agent.stop)
+            return
+        self.bar.append("user", said, is_steer=self.bar.phase in Phase.BUSY)
+        self._submit(said)
 
     # MARK: IPC (`waterfall toggle`, `waterfall stop`)
 
@@ -797,6 +877,11 @@ class WaterfallApp:
             self.quit()
 
     def quit(self):
+        if self.handsfree is not None:
+            self.handsfree.stop()
+        if self.speaker is not None:
+            self.speaker.stop()
+
         def shutdown():
             try:
                 self.agent.stop()

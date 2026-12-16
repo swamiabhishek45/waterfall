@@ -335,6 +335,14 @@ class OpenAISpeaker:
         self._proc: Optional[subprocess.Popen] = None
         self._cancel = threading.Event()
         self._lock = threading.Lock()
+        self._thread: Optional[threading.Thread] = None
+
+    @property
+    def is_speaking(self) -> bool:
+        t = self._thread
+        p = self._proc
+        return (t is not None and t.is_alive()) or (p is not None and p.poll() is None) or (
+            self.fallback is not None and getattr(self.fallback, "is_speaking", False))
 
     def speak(self, text: str) -> None:
         self.stop()
@@ -342,7 +350,8 @@ class OpenAISpeaker:
         if not text:
             return
         self._cancel = threading.Event()
-        threading.Thread(target=self._run, args=(text, self._cancel), name="waterfall-tts", daemon=True).start()
+        self._thread = threading.Thread(target=self._run, args=(text, self._cancel), name="waterfall-tts", daemon=True)
+        self._thread.start()
 
     def _run(self, text: str, cancel: threading.Event) -> None:
         import httpx
@@ -374,11 +383,16 @@ class OpenAISpeaker:
                         proc.stdin.close()
                     except OSError:
                         pass
+                    while proc.poll() is None and not cancel.is_set():
+                        time.sleep(0.05)
                     return
                 pcm = b"".join(r.iter_bytes())
             if cancel.is_set():
                 return
             self._play_windows(pcm)
+            end = time.monotonic() + len(pcm) / (RATE * 2)
+            while time.monotonic() < end and not cancel.is_set():  # is_speaking covers the playback
+                time.sleep(0.05)
         except Exception as e:  # noqa: BLE001
             log.info("openai speech failed (%s); using the system voice", e)
             if self.fallback is not None and not cancel.is_set():

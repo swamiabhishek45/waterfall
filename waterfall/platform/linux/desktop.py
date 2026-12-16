@@ -250,6 +250,23 @@ def _strip_field_codes(cmd: str) -> str:
     return re.sub(r"\s%[fFuUdDnNickvm]", "", cmd).strip()
 
 
+def _open_uri_quietly(uri: str) -> None:
+    """Opens a URL or file in its default app, with that app's output discarded (browsers print a lot)."""
+    for cmd in (["gio", "open", uri], ["xdg-open", uri]):
+        if shutil.which(cmd[0]):
+            p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                 start_new_session=True)
+            try:
+                _, err = p.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                return  # still handing over: the app is starting
+            if p.returncode == 0:
+                return
+            raise RuntimeError((err or b"").decode("utf-8", "replace").strip()[:200] or f"{cmd[0]} failed")
+    from gi.repository import Gio
+    Gio.AppInfo.launch_default_for_uri(uri, None)
+
+
 # Accessibility apps that are parts of the desktop, not apps the user works in.
 BACKGROUND_PROCESSES = {"gjs", "gnome-shell", "mutter-x11-frames", "xdg-desktop-portal-gnome", "evolution-alarm-notify",
                         "ibus-extension-gtk3", "ibus-x11", "gsd-media-keys", "at-spi2-registryd",
@@ -853,7 +870,7 @@ class LinuxDesktop(Desktop):
         if res.kind in ("url", "file"):
             shown = res.path or res.url
             try:
-                Gio.AppInfo.launch_default_for_uri(res.url, None)
+                _open_uri_quietly(res.url)
             except Exception as e:  # noqa: BLE001
                 return OpenResult(False, f"couldn't open {shown}: {e}")
             handler = None
@@ -926,7 +943,13 @@ class LinuxDesktop(Desktop):
                 def got_pid(_info, pid, _data=None):
                     pid_box["pid"] = pid
 
-                info.launch_uris_as_manager([], ctx, GLib.SpawnFlags.SEARCH_PATH, None, None, got_pid, None)
+                # The app's output goes to /dev/null, not to the terminal Waterfall was started from.
+                null = os.open(os.devnull, os.O_RDWR)
+                try:
+                    info.launch_uris_as_manager_with_fds([], ctx, GLib.SpawnFlags.SEARCH_PATH, None, None, got_pid,
+                                                         None, null, null, null)
+                finally:
+                    os.close(null)
             else:
                 info.launch([], None)
         except Exception as e:  # noqa: BLE001

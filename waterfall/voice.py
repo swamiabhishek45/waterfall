@@ -204,6 +204,10 @@ class ReplySpeaker:
     def __init__(self):
         self._proc: Optional[subprocess.Popen] = None
 
+    @property
+    def is_speaking(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None
+
     def speak(self, text: str) -> None:
         self.stop()
         text = text.strip()

@@ -505,9 +505,25 @@ class CommandBar(QWidget):
         self.metrics_text = text
         self._refresh()
 
+    MIC_STYLE = ("QToolButton {{ background: {bg}; border: none; border-radius: 9px; font-size: 14px; color: #e4e4e7;"
+                 " padding: 0 3px; }} QToolButton:hover {{ background: rgba(255,255,255,0.12); }}")
+
     def set_voice_available(self, available: bool, why: str = "") -> None:
         self.mic_button.setEnabled(available)
-        self.mic_button.setToolTip("Speak an instruction" if available else (why or "Voice input isn't set up"))
+        if not getattr(self, "handsfree", False):
+            self.mic_button.setToolTip("Speak an instruction" if available else (why or "Voice input isn't set up"))
+
+    def set_handsfree(self, on: bool, paused: bool = False) -> None:
+        """Hands-free listening: the mic button shows it's on (click to pause)."""
+        self.handsfree = on
+        if on:
+            self.mic_button.setStyleSheet(self.MIC_STYLE.format(bg="rgba(14,165,233,0.45)"))
+            self.mic_button.setToolTip("Listening hands-free — just speak. Click to pause.")
+        else:
+            self.mic_button.setStyleSheet(self.MIC_STYLE.format(bg="transparent"))
+            self.mic_button.setToolTip("Hands-free listening is paused — click to resume" if paused
+                                       else "Speak an instruction")
+        self._refresh()
 
     def latest_reply(self) -> Optional[Message]:
         for m in reversed(self.messages):
@@ -719,7 +735,7 @@ class CommandBar(QWidget):
                                         f" font-weight: {600 if emphasized else 400};")
         self.stop_button.setVisible(busy)
         self.model_button.setVisible(s in ("resting", "typing", "conversation", "finished", "error") or not busy)
-        self.mic_button.setVisible(not busy or self.panel_is_key)
+        self.mic_button.setVisible(not busy or self.panel_is_key or getattr(self, "handsfree", False))
         self.min_button.setVisible(not busy)
 
         # Sheet

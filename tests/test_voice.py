@@ -25,3 +25,38 @@ def test_a_click_is_not_speech():
 def test_steady_noise_raises_the_floor():
     end, g = run([900] * 40)  # a loud fan from the start
     assert not g.heard and g.threshold() >= 2700
+
+
+# MARK: Hands-free phrases
+
+from waterfall.handsfree import confirmation_reply, is_noise, is_stop_command, strip_wake_word  # noqa: E402
+
+
+def test_stop_commands():
+    for t in ("Stop.", "okay stop", "Please cancel that!", "never mind", "Stop, stop."):
+        assert is_stop_command(t), t
+    for t in ("stop the video", "cancel my subscription", "open YouTube"):
+        assert not is_stop_command(t), t
+
+
+def test_confirmation_replies():
+    assert confirmation_reply("Yes, go ahead.") is True
+    assert confirmation_reply("okay") is True
+    assert confirmation_reply("Sure, do it") is True
+    assert confirmation_reply("No.") is False
+    assert confirmation_reply("don't send it") is False
+    assert confirmation_reply("do not") is False
+    assert confirmation_reply("open the second video and play it now please") is None
+    assert confirmation_reply("what is this") is None
+
+
+def test_wake_word():
+    assert strip_wake_word("Waterfall, open YouTube.", "waterfall") == "open YouTube"
+    assert strip_wake_word("Hey Waterfall open chrome", "Waterfall") == "open chrome"
+    assert strip_wake_word("open chrome", "waterfall") is None
+    assert strip_wake_word("open chrome", "") == "open chrome"
+
+
+def test_noise_transcripts_are_ignored():
+    assert is_noise("Thank you.") and is_noise("um") and is_noise("")
+    assert not is_noise("Open YouTube")
