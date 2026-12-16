@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "waterfall"
+version = "1.0.0"
+description = "An AI model that operates your Linux or Windows desktop in real time: type or say what you want, watch it happen."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = [
+    "PySide6-Essentials>=6.6",
+    "httpx>=0.27",
+    "keyring>=24",
+    "platformdirs>=4",
+    "Pillow>=10",
+    "mss>=9",
+    "python-xlib>=0.33; sys_platform == 'linux'",
+    "comtypes>=1.4; sys_platform == 'win32'",
+]
+
+[project.optional-dependencies]
+voice = ["vosk>=0.3.45", "sounddevice>=0.4"]
+dev = ["pytest>=8", "pyflakes>=3"]
+
+[project.scripts]
+waterfall = "waterfall.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["waterfall*"]
+
+[tool.setuptools.package-data]
+waterfall = ["resources/*", "platform/linux/gnome_extension/*/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

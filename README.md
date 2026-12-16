@@ -1,0 +1,130 @@
+# Waterfall
+
+An AI model that operates your Linux or Windows desktop in real time. Type or say what you want — "open
+Calculator and work out 17% of 2,340", "turn on dark mode", "reply to the last email from Sam" — and watch the
+model click, type and scroll for you. It is a cross-platform port of
+[Freefall](https://github.com/kendrekaran/freefall) (macOS, Swift) in Python and Qt.
+
+How it works, in one paragraph: each step, Waterfall reads the frontmost window through the accessibility API
+(AT-SPI on Linux, UI Automation on Windows) into a numbered list of controls, optionally adds a screenshot, and
+streams that to the model. The model answers with one command per line (`click #12`, `type "hello"`,
+`key ctrl+l`, `open firefox`, `scroll down`, `set #4 "text"`, `circle #7 "here"`, `say …`, `done`), and each
+line runs the moment it arrives, while the model is still writing. You can type a new instruction mid-task to
+steer it, press Stop (or Esc twice) to stop it, and simply grab the mouse to take over: it pauses until you let
+go.
+
+## Safety
+
+- Anything that sends, deletes, buys, posts or quits asks you first (Allow / Deny on the command bar), unless
+  your instruction already said to do exactly that.
+- Typing into password fields, dangerous shell commands, Ctrl+Q / Alt+F4 / lock / log out, and moving files to
+  the Trash are gated the same way.
+- API keys live in the system keyring (Secret Service on Linux, Credential Manager on Windows) and are never
+  logged.
+- What the model sees (window text and, for vision models, screenshots) goes to the provider you pick. Pick a
+  local model (Ollama, LM Studio) to keep everything on your machine.
+
+## Install
+
+Python 3.10+.
+
+### Linux (GNOME on Wayland or X11; other X11 desktops work too)
+
+```bash
+sudo apt install python3-gi gir1.2-atspi-2.0 gstreamer1.0-pipewire gstreamer1.0-plugins-good wl-clipboard
+python3 -m venv --system-site-packages .venv      # system site packages: PyGObject comes from apt
+.venv/bin/pip install -e .                        # add [voice] for speech input
+.venv/bin/waterfall setup                         # asks before each step
+.venv/bin/waterfall                               # or press Ctrl+Alt+Space once setup has added the shortcut
+```
+
+`waterfall setup` offers to:
+
+1. turn on accessibility (`org.gnome.desktop.interface toolkit-accessibility`),
+2. install the **Waterfall Helper** GNOME Shell extension — it tells Waterfall which window is in front and
+   where it is, which Wayland does not let ordinary apps know. **Log out and back in once** to load it. Without
+   it Waterfall still works, but window positions are estimated (maximized windows are exact),
+3. bind **Ctrl+Alt+Space** to show/hide the command bar, and add an app-menu launcher,
+4. make Chrome, Chromium, Edge, Brave, VS Code, Slack, Discord and other Chromium/Electron apps expose their
+   controls (`--force-renderer-accessibility`). **Restart those apps** afterwards. Waterfall's own `open`
+   command already launches them this way.
+
+On Wayland, mouse, keyboard and screenshots go through GNOME's Remote Desktop portal (Mutter): GNOME may show a
+"remote control" indicator while Waterfall works. On X11 they go through XTest.
+
+### Windows 10 / 11
+
+```powershell
+py -m venv .venv
+.venv\Scripts\pip install -e .
+.venv\Scripts\waterfall
+```
+
+Windows apps expose UI Automation out of the box (Chrome and Edge included). Windows will not let any program
+type into windows of apps running as administrator unless Waterfall also runs as administrator. Bind a hotkey
+by giving the Start-menu shortcut a "Shortcut key", or run `waterfall toggle` from your own launcher.
+
+## Models
+
+Pick one in Settings (tray icon → Settings, or the model menu on the command bar).
+
+| Provider | Key | Notes |
+|---|---|---|
+| Claude Code | your Claude subscription | uses the `claude` CLI if installed and signed in; Haiku / Sonnet / Opus |
+| OpenCode | none | free models through the `opencode` CLI |
+| Anthropic, OpenAI, Gemini, Groq, OpenRouter, DeepSeek, Kimi, MiniMax | API key | |
+| Ollama, LM Studio | none | local; nothing leaves your machine |
+| Any Anthropic- or OpenAI-compatible API | optional | set the base URL |
+
+Models that cannot read images get the element list only; "Screenshots" in Settings controls when images are
+sent.
+
+## Command line
+
+```
+waterfall                     start the app (tray icon + command bar)
+waterfall toggle | show | stop | settings | quit
+waterfall submit "…"          send an instruction to the running app
+waterfall run "…" [--yes]     run one task in this terminal, without the command bar
+waterfall dry-run "…"         let the model plan against the real screen; nothing is clicked or typed
+waterfall dump-screen         print what the model would see (add --screenshot FILE)
+waterfall doctor              check accessibility, input, screenshots, providers
+waterfall list-models
+waterfall setup               Linux desktop integration (asks before each change)
+```
+
+Logs: `~/.local/share/waterfall/waterfall.log` (Linux), `%LOCALAPPDATA%\waterfall\waterfall.log` (Windows).
+
+## Voice
+
+`pip install -e .[voice]`, download a [Vosk](https://alphacephei.com/vosk/models) model (e.g.
+`vosk-model-small-en-us-0.15`) and choose its folder in Settings. Click the microphone on the command bar and
+speak; a short pause sends the instruction. "Speak replies" reads the model's `say` lines aloud (`spd-say` /
+`espeak-ng` on Linux, the built-in voice on Windows).
+
+## Layout
+
+```
+waterfall/
+  core/          platform-independent: action language, streaming parser, agent loop, prompt, risk checks,
+                 instant commands, app/URL resolution, accessibility-tree labeling
+  models/        model sessions: Anthropic / OpenAI / Ollama HTTP, Claude Code CLI, OpenCode
+  platform/      Desktop interface; linux/ (AT-SPI worker, Mutter, X11, GNOME extension), windows/ (UIA worker,
+                 SendInput, Win32)
+  perception.py  builds the observation (element list + screenshot) for the model
+  executor.py    runs actions: targeting, focus and typing checks, approvals, drawings
+  app.py, ui/    Qt app: command bar, overlay (agent cursor, ripples, drawings), settings, tray
+tests/           pytest
+```
+
+## Development
+
+```bash
+.venv/bin/pip install -e .[dev]
+.venv/bin/pytest
+.venv/bin/pyflakes waterfall tests
+```
+
+## License
+
+MIT, like Freefall.

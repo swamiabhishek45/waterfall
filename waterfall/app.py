@@ -1,0 +1,749 @@
+"""The Waterfall app: wires perception, the executor, the model session and the agent loop (on an asyncio
+thread) to the Qt UI (command bar, overlay, tray, settings) on the main thread."""
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import logging
+import os
+import sys
+import threading
+import time
+from typing import Any, Callable, Optional, Sequence, Tuple
+
+from . import APP_ID, APP_NAME
+from .core.actions import Rect
+from .core.agent import AgentController, AgentUI, Phase, TurnMetrics
+from .executor import ActionExecutor, ExecutorHost, ResolvedAnnotation
+from .models.factory import backend_kind, make_session, setup_problem
+from .perception import PerceptionEngine
+from .platform import get_desktop
+from .platform.base import Desktop
+from .settings import AppSettings, KeyStore, model_menu, short_name
+
+log = logging.getLogger("waterfall.app")
+
+IPC_NAME = f"{APP_ID}-{os.getuid() if hasattr(os, 'getuid') else os.environ.get('USERNAME', 'user')}"
+
+
+def prepare_qt_environment() -> None:
+    """Overlays and an always-on-top bar need X11 window control: on a Wayland session use XWayland."""
+    if sys.platform.startswith("linux") and os.environ.get("WAYLAND_DISPLAY") and os.environ.get("DISPLAY"):
+        os.environ.setdefault("QT_QPA_PLATFORM", "xcb")
+    os.environ.setdefault("QT_ACCESSIBILITY", "0")  # Waterfall's own windows stay out of the tree it reads
+
+
+class AgentThread:
+    """An asyncio loop on its own thread."""
+
+    def __init__(self):
+        self.loop = asyncio.new_event_loop()
+        self.thread = threading.Thread(target=self._run, name="waterfall-agent", daemon=True)
+        self.ready = threading.Event()
+
+    def _run(self):
+        asyncio.set_event_loop(self.loop)
+        self.ready.set()
+        self.loop.run_forever()
+
+    def start(self):
+        self.thread.start()
+        self.ready.wait()
+
+    def call(self, fn: Callable, *args) -> None:
+        self.loop.call_soon_threadsafe(fn, *args)
+
+    def run(self, coro) -> "asyncio.Future":
+        return asyncio.run_coroutine_threadsafe(coro, self.loop)
+
+    def stop(self):
+        self.loop.call_soon_threadsafe(self.loop.stop)
+
+
+class InputRecorder:
+    """Wraps the desktop's input methods to remember when Waterfall last sent input, so the user's own input
+    can be told apart from it (takeover detection) and the pointer position it left."""
+
+    def __init__(self, desktop: Desktop):
+        self.desktop = desktop
+        self.last_injection = 0.0
+        self.last_pointer: Optional[Tuple[float, float]] = None
+        for name in ("move", "button", "scroll", "key", "modifier", "type_char", "press"):
+            original = getattr(desktop, name, None)
+            if original is None:
+                continue
+            setattr(desktop, name, self._wrap(name, original))
+
+    def _wrap(self, name: str, fn: Callable) -> Callable:
+        def wrapped(*args, **kwargs):
+            self.last_injection = time.monotonic()
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                self.last_injection = time.monotonic()
+                if name == "move" and len(args) >= 2:
+                    self.last_pointer = (float(args[0]), float(args[1]))
+        return wrapped
+
+
+class TakeoverMonitor:
+    """Notices the user grabbing the mouse or keyboard while the agent works (input that isn't Waterfall's),
+    and when they've been quiet again for a moment. Polls the session's idle time and the pointer."""
+
+    POLL = 0.1
+    QUIET_AFTER_INJECTION = 0.35
+    MOVEMENT_THRESHOLD = 6.0
+    IDLE_DELAY = 1.2
+
+    def __init__(self, desktop: Desktop, recorder: InputRecorder, on_takeover: Callable[[], None],
+                 on_idle: Callable[[], None]):
+        self.desktop = desktop
+        self.recorder = recorder
+        self.on_takeover = on_takeover
+        self.on_idle = on_idle
+        self.agent_active = False
+        self.taken_over = False
+        self._last_real_input = 0.0
+        self._task: Optional[asyncio.Task] = None
+        self.enabled = True
+
+    def set_active(self, active: bool) -> None:
+        if active == self.agent_active:
+            return
+        self.agent_active = active
+        self.taken_over = False
+        if active and self._task is None:
+            self._task = asyncio.get_running_loop().create_task(self._run())
+
+    async def _run(self):
+        loop = asyncio.get_running_loop()
+        try:
+            while self.agent_active or self.taken_over:
+                await asyncio.sleep(self.POLL)
+                if not self.enabled:
+                    continue
+                user = await loop.run_in_executor(None, self._user_input_seen)
+                now = time.monotonic()
+                if user:
+                    self._last_real_input = now
+                    if not self.taken_over and self.agent_active:
+                        self.taken_over = True
+                        self.on_takeover()
+                elif self.taken_over and now - self._last_real_input >= self.IDLE_DELAY:
+                    self.taken_over = False
+                    self.on_idle()
+        finally:
+            self._task = None
+
+    def _user_input_seen(self) -> bool:
+        since_injection = time.monotonic() - self.recorder.last_injection
+        if since_injection < self.QUIET_AFTER_INJECTION:
+            return False
+        try:
+            idle = self.desktop.user_idle_seconds()
+        except Exception:  # noqa: BLE001
+            idle = None
+        if idle is not None and idle + 0.05 < since_injection - 0.15:
+            return True
+        if self.recorder.last_pointer is not None:
+            try:
+                x, y = self.desktop.pointer()
+            except Exception:  # noqa: BLE001
+                return False
+            lx, ly = self.recorder.last_pointer
+            if abs(x - lx) + abs(y - ly) > self.MOVEMENT_THRESHOLD and idle is None:
+                return True
+        return False
+
+
+def make_bridge():
+    from PySide6.QtCore import QObject, Signal
+
+    class Bridge(QObject):
+        phase = Signal(str, object)
+        activity = Signal(object)
+        said = Signal(str)
+        error = Signal(str)
+        ask = Signal(str)
+        metrics = Signal(object)
+        task_started = Signal(str)
+        cursor = Signal(float, float, float)
+        ripple = Signal(float, float)
+        annotation = Signal(object)
+        clear_annotations = Signal()
+        resign_keyboard = Signal()
+        mouse_through = Signal(bool)
+        call = Signal(object)
+
+    return Bridge()
+
+
+class QtAgentUI(AgentUI):
+    """AgentUI on the agent loop: forwards to the Qt thread through signals."""
+
+    def __init__(self, app: "WaterfallApp"):
+        self.app = app
+        self._confirm: Optional[asyncio.Future] = None
+
+    def phase_changed(self, phase: str, error: Optional[str] = None) -> None:
+        self.app.bridge.phase.emit(phase, error)
+        self.app.takeover.set_active(phase in Phase.BUSY and phase != Phase.CONFIRMING or phase == Phase.PAUSED)
+
+    def activity(self, text: Optional[str]) -> None:
+        self.app.bridge.activity.emit(text)
+
+    def said(self, text: str) -> None:
+        self.app.bridge.said.emit(text)
+
+    def error(self, text: str) -> None:
+        self.app.bridge.error.emit(text)
+
+    async def confirm(self, question: str) -> bool:
+        if self._confirm is not None and not self._confirm.done():
+            self._confirm.set_result(False)
+        fut = asyncio.get_running_loop().create_future()
+        self._confirm = fut
+        self.app.bridge.ask.emit(question)
+        try:
+            return await fut
+        finally:
+            if self._confirm is fut:
+                self._confirm = None
+
+    def answer(self, yes: bool) -> None:
+        if self._confirm is not None and not self._confirm.done():
+            self._confirm.set_result(yes)
+
+    def metrics(self, m: TurnMetrics) -> None:
+        self.app.bridge.metrics.emit(m)
+
+    def task_started(self, instruction: str) -> None:
+        self.app.bridge.task_started.emit(instruction)
+
+
+class QtExecutorHost(ExecutorHost):
+    def __init__(self, app: "WaterfallApp"):
+        self.app = app
+        self.bar_rect: Optional[Tuple[int, int, int, int]] = None  # updated from the Qt thread
+        self.bar_visible = False
+        self.bar_is_key = False
+        self._done = threading.Event()
+
+    # The executor works in screen pixels; Qt draws in logical pixels (they differ under Windows scaling).
+    def _s(self) -> float:
+        return self.app.ui_scale
+
+    def move_agent_cursor(self, point, duration):
+        s = self._s()
+        self.app.bridge.cursor.emit(float(point[0]) / s, float(point[1]) / s, float(duration))
+
+    def show_click_ripple(self, point):
+        s = self._s()
+        self.app.bridge.ripple.emit(float(point[0]) / s, float(point[1]) / s)
+
+    def show_annotation(self, annotation: ResolvedAnnotation):
+        s = self._s()
+        if s != 1.0:
+            rect = annotation.rect
+            if rect is not None:
+                rect = Rect(rect.x / s, rect.y / s, rect.w / s, rect.h / s)
+            annotation = dataclasses.replace(annotation, rect=rect,
+                                             points=[(px / s, py / s) for px, py in (annotation.points or [])])
+        self.app.bridge.annotation.emit(annotation)
+
+    def clear_annotations(self):
+        self.app.bridge.clear_annotations.emit()
+
+    def resign_keyboard(self) -> bool:
+        if not (self.bar_visible and self.bar_is_key):
+            return False
+        self._done.clear()
+        self.app.bridge.resign_keyboard.emit()
+        self._done.wait(0.4)
+        return True
+
+    def let_mouse_through(self, points: Sequence[Tuple[float, float]]) -> Any:
+        r = self.bar_rect
+        if not self.bar_visible or r is None:
+            return None
+        s = self._s()
+        x, y, w, h = (v * s for v in r)
+        if not any(x - 8 <= px <= x + w + 8 and y - 8 <= py <= y + h + 8 for px, py in points):
+            return None
+        self._done.clear()
+        self.app.bridge.mouse_through.emit(True)
+        self._done.wait(0.3)
+        return True
+
+    def restore_mouse(self, token: Any) -> None:
+        self.app.bridge.mouse_through.emit(False)
+
+    def qt_done(self):
+        self._done.set()
+
+
+class WaterfallApp:
+    def __init__(self, argv):
+        prepare_qt_environment()
+        from PySide6.QtCore import QCoreApplication
+        from PySide6.QtWidgets import QApplication
+        existing = QCoreApplication.instance()
+        if existing is not None and not isinstance(existing, QApplication):
+            existing.shutdown()  # a leftover non-GUI instance (e.g. from an IPC check) blocks the GUI one
+        self.qapp = QApplication.instance() or QApplication(argv)
+        self.qapp.setApplicationName(APP_NAME)
+        self.qapp.setQuitOnLastWindowClosed(False)
+        self.settings = AppSettings.load()
+        self.keys = KeyStore()
+        self.desktop = get_desktop()
+        self.ui_scale = max(0.5, float(self.desktop.ui_scale() or 1.0))
+        self.recorder = InputRecorder(self.desktop)
+        self.agent_thread = AgentThread()
+        self.agent_thread.start()
+        self.bridge = make_bridge()
+        self.ui = QtAgentUI(self)
+        self.host = QtExecutorHost(self)
+        self.perception = PerceptionEngine(self.desktop, lambda: self.settings.screenshot_width)
+        self.executor = ActionExecutor(self.desktop, self.perception, self.host, lambda: self.settings.mouse_speed)
+        self.takeover = TakeoverMonitor(self.desktop, self.recorder, self._on_takeover, self._on_user_idle)
+        self.agent: Optional[AgentController] = None
+        self._backend = backend_kind(self.settings.model)
+        self.speaker = None
+        self.listener = None
+        self._build_agent()
+        self._build_ui()
+        self._start_ipc()
+        self.settings.on_change(self._settings_changed_threadsafe)
+
+    # MARK: Agent
+
+    def _build_agent(self):
+        done = threading.Event()
+
+        def build():
+            session = make_session(self.settings, self.keys)
+            self.agent = AgentController(session, self.perception, self.executor, self.ui,
+                                         self.settings.agent_settings)
+            self.agent.frontmost_id = self._frontmost_id
+            self.agent.frontmost_is_self = self._frontmost_is_self
+            done.set()
+
+        self.agent_thread.call(build)
+        done.wait(5)
+
+    def _frontmost_id(self) -> Optional[str]:
+        w = self.perception.target_window()
+        return w.app_id if w else None
+
+    def _frontmost_is_self(self) -> bool:
+        try:
+            w = self.desktop.frontmost()
+        except Exception:  # noqa: BLE001
+            return False
+        return bool(w and w.is_self)
+
+    def _on_takeover(self):
+        if self.settings.pause_on_user_input and self.agent is not None:
+            self.agent.user_took_over()
+
+    def _on_user_idle(self):
+        if self.agent is not None and self.agent._phase == Phase.PAUSED:  # noqa: SLF001
+            self.agent.user_resumed()
+
+    def _settings_changed_threadsafe(self):
+        self.agent_thread.call(self._apply_settings)
+
+    def _apply_settings(self):
+        if self.agent is None:
+            return
+        self.takeover.enabled = self.settings.pause_on_user_input
+        kind = backend_kind(self.settings.model)
+        if kind != self._backend:
+            self._backend = kind
+            self.agent.replace_session(make_session(self.settings, self.keys))
+        else:
+            self.agent.settings_changed()
+        self.bridge.call.emit(self._refresh_setup_hint)
+
+    # MARK: UI
+
+    def _build_ui(self):
+        from PySide6.QtGui import QAction, QIcon
+        from PySide6.QtWidgets import QMenu, QSystemTrayIcon
+
+        from .ui.command_bar import CommandBar
+        from .ui.overlay import Overlay
+        self.bar = CommandBar(lambda: model_menu(self.settings, lambda p: self.keys.has(p.id)),
+                              self._current_model, hotkey_name=self._hotkey_display(), anchor=self.settings.bar_anchor)
+        self.overlay = Overlay()
+        self.settings_window = None
+
+        b = self.bridge
+        b.phase.connect(self._on_phase)
+        b.activity.connect(self.bar.set_activity)
+        b.said.connect(self._on_said)
+        b.error.connect(lambda t: self.bar.append("error", t))
+        b.ask.connect(self._on_ask)
+        b.metrics.connect(self._on_metrics)
+        b.task_started.connect(lambda _t: None)
+        b.cursor.connect(self.overlay.move_agent_cursor)
+        b.ripple.connect(self.overlay.show_click_ripple)
+        b.annotation.connect(self._on_annotation)
+        b.clear_annotations.connect(self.overlay.clear_annotations)
+        b.resign_keyboard.connect(self._resign_keyboard)
+        b.mouse_through.connect(self._mouse_through)
+        b.call.connect(lambda fn: fn())
+
+        self.bar.submitted.connect(self._submit)
+        self.bar.retry_requested.connect(self._submit)
+        self.bar.stop_requested.connect(lambda: self.agent_thread.call(self.agent.stop))
+        self.bar.confirm_answered.connect(lambda yes: self.agent_thread.call(self.ui.answer, yes))
+        self.bar.new_conversation.connect(lambda: self.agent_thread.call(self.agent.new_conversation))
+        self.bar.settings_requested.connect(self.show_settings)
+        self.bar.model_selected.connect(lambda mid: self.settings.update(model=mid))
+        self.bar.voice_toggled.connect(self._toggle_voice)
+        self.bar.key_focus_changed.connect(self._bar_focus_changed)
+
+        from PySide6.QtCore import QTimer
+        self._geom_timer = QTimer()
+        self._geom_timer.timeout.connect(self._sync_bar_geometry)
+        self._geom_timer.start(150)
+
+        # Tray
+        self.tray = None
+        if QSystemTrayIcon.isSystemTrayAvailable():
+            icon = QIcon(os.path.join(os.path.dirname(__file__), "resources", "waterfall.svg"))
+            self.tray = QSystemTrayIcon(icon)
+            menu = QMenu()
+            for title, fn in ((f"Show {APP_NAME}", lambda: self.bar.show_bar(True)),
+                              ("Stop task", lambda: self.agent_thread.call(self.agent.stop)),
+                              ("New conversation", lambda: self.agent_thread.call(self.agent.new_conversation)),
+                              ("Settings…", self.show_settings),
+                              (f"Quit {APP_NAME}", self.quit)):
+                a = QAction(title, menu)
+                a.triggered.connect(fn)
+                menu.addAction(a)
+            self.tray.setContextMenu(menu)
+            self.tray.setToolTip(APP_NAME)
+            self.tray.activated.connect(lambda reason: self.bar.toggle() if reason == QSystemTrayIcon.Trigger else None)
+            self.tray.show()
+            self._tray_menu = menu
+
+        from .voice import availability
+        ok, why = availability(self.settings.voice_model_path)
+        self.bar.set_voice_available(ok, why)
+        self._refresh_setup_hint()
+        self.bar.show_bar(True)
+        QTimer.singleShot(150, lambda: self.desktop.activate_own(APP_NAME))
+        self.agent_thread.call(self._prewarm)
+
+    def _prewarm(self):
+        if setup_problem(self.settings, self.keys) is None:
+            self.agent.prewarm()
+
+    def _hotkey_display(self) -> str:
+        h = self.settings.hotkey
+        return (h.replace("<Control>", "Ctrl+").replace("<Alt>", "Alt+").replace("<Super>", "Super+")
+                .replace("<Shift>", "Shift+").replace("space", "Space"))
+
+    def _current_model(self) -> Tuple[str, str]:
+        m = self.settings.model
+        return short_name(m), m
+
+    def _refresh_setup_hint(self):
+        self.bar.set_setup_hint(setup_problem(self.settings, self.keys))
+        self.bar._refresh()  # noqa: SLF001
+
+    def _sync_bar_geometry(self):
+        g = self.bar.frameGeometry()
+        self.host.bar_rect = (g.x(), g.y(), g.width(), g.height())
+        self.host.bar_visible = self.bar.isVisible()
+        self.host.bar_is_key = self.bar.isActiveWindow()
+
+    def _bar_focus_changed(self, key: bool):
+        self.host.bar_is_key = key
+
+    def _submit(self, text: str):
+        problem = setup_problem(self.settings, self.keys)
+        if problem:
+            self.bar.append("error", problem)
+            return
+        self.agent_thread.call(self.agent.submit, text)
+
+    def _on_phase(self, phase: str, error):
+        self.bar.set_phase(phase, error)
+        busy = phase in Phase.BUSY
+        self.overlay.agent_active = busy
+        if not busy:
+            self.overlay.task_ended(self.settings.keep_annotations)
+
+    def _on_said(self, text: str):
+        self.bar.append("agent", text)
+        if self.settings.speak_replies:
+            if self.speaker is None:
+                from .voice import ReplySpeaker
+                self.speaker = ReplySpeaker()
+            self.speaker.speak(text)
+
+    def _on_ask(self, question: str):
+        self.bar.ask(question)
+        if not self.bar.isVisible():
+            self.bar.show_bar(False)
+
+    def _on_metrics(self, m: TurnMetrics):
+        parts = []
+        if m.first_action_ms is not None:
+            parts.append(f"first action {m.first_action_ms / 1000:.1f} s")
+        elif m.first_token_ms is not None:
+            parts.append(f"first token {m.first_token_ms / 1000:.1f} s")
+        self.bar.set_metrics(" · ".join(parts) or None)
+
+    def _on_annotation(self, a: ResolvedAnnotation):
+        rect = (a.rect.x, a.rect.y, a.rect.w, a.rect.h) if a.rect else None
+        self.overlay.show_annotation(a.kind, rect, a.points, a.label, a.color)
+
+    def _resign_keyboard(self):
+        """Gives the keyboard back to the app being controlled."""
+        win = self.perception.last_window
+        done = False
+        if win is not None and win.id is not None:
+            try:
+                done = self.desktop.activate(win)
+            except Exception:  # noqa: BLE001
+                done = False
+        if not done:
+            visible = self.bar.isVisible()
+            self.bar.hide()
+            if visible:
+                self.bar.show_bar(False)
+        self.host.bar_is_key = False
+        self.host.qt_done()
+
+    def _mouse_through(self, on: bool):
+        if on:
+            self._bar_was_visible = self.bar.isVisible()
+            self.bar.hide()
+            self.host.bar_visible = False
+            self.host.qt_done()
+        elif getattr(self, "_bar_was_visible", False):
+            self.bar.show_bar(False)
+
+    def toggle(self):
+        self.bar.toggle()
+        if self.bar.isVisible():
+            from PySide6.QtCore import QTimer
+            QTimer.singleShot(60, lambda: self.desktop.activate_own(APP_NAME))
+
+    def show_settings(self):
+        from .ui.settings_window import SettingsWindow
+        if self.settings_window is None:
+            self.settings_window = SettingsWindow(self.settings, self.keys, self._run_settings_task, self.status_text)
+            self.settings_window.changed.connect(self._refresh_setup_hint)
+        self.settings_window.show_window()
+        from PySide6.QtCore import QTimer
+        QTimer.singleShot(150, lambda: self.desktop.activate_own(f"{APP_NAME} Settings"))
+
+    def _run_settings_task(self, what: str, on_done: Callable):
+        async def job():
+            from .core import prompt
+            from .models import http
+            from .models.config import BACKEND_OLLAMA, BACKEND_OPENCODE
+            from .models.factory import claude_launch_config, http_config
+            from .settings import api_preset
+            if what == "test":
+                p = api_preset(self.settings.model)
+                if p is None:
+                    from .models import claude_cli
+                    st = await asyncio.get_running_loop().run_in_executor(None, claude_cli.status, self.settings.claude_path)
+                    if st.cli_path is None or not st.logged_in:
+                        return (False, st.detail or "Claude Code isn't ready")
+                    if claude_launch_config(self.settings) is None:
+                        return (False, "Claude Code wasn't found")
+                    return (True, f"Claude Code {st.version or ''} is installed and signed in"
+                            + (f" ({st.auth_method})" if st.auth_method else ""))
+                c = http_config(self.settings, self.keys)
+                if c is None:
+                    return (False, "not configured")
+                if p.backend == BACKEND_OPENCODE:
+                    from .models import opencode
+                    return await opencode.test_connection(c)
+                r = await http.test_connection(c)
+                timing = f" (first token {r.first_token_ms} ms)" if r.ok and r.first_token_ms else ""
+                return (r.ok, r.message + timing)
+            if what == "list_models":
+                p = api_preset(self.settings.model)
+                if p is None:
+                    return []
+                if p.backend == BACKEND_OPENCODE:
+                    from .models import opencode
+                    return await asyncio.get_running_loop().run_in_executor(None, opencode.list_models)
+                if p.backend == BACKEND_OLLAMA:
+                    return await http.ollama_models(self.settings.base_url(p))
+                c = http_config(self.settings, self.keys) or p.make_config(prompt.build(""), api_key=self.keys.get(p.id))
+                return await http.list_models(c, p.models_url)
+            return None
+
+        fut = self.agent_thread.run(job())
+
+        def finished(f):
+            try:
+                result, error = f.result(), None
+            except Exception as e:  # noqa: BLE001
+                result, error = None, str(e)
+            self.bridge.call.emit(lambda: on_done(result, error))
+
+        fut.add_done_callback(finished)
+
+    def status_text(self) -> str:
+        from .models import claude_cli
+        lines = []
+        d = self.desktop
+        name = getattr(d, "name", sys.platform)
+        lines.append(f"Platform: {name}")
+        try:
+            lines.append("Accessibility: " + ("on" if d.accessibility_available() else
+                                               "off — run `waterfall setup` (Linux) to turn it on"))
+        except Exception as e:  # noqa: BLE001
+            lines.append(f"Accessibility: error {e}")
+        backend = getattr(d, "input_backend", lambda: "native")()
+        lines.append("Mouse and keyboard control: " + {"mutter": "GNOME remote desktop (Wayland)", "xtest": "XTest (X11)",
+                                                       "none": "unavailable on this desktop", "native": "SendInput"}
+                     .get(backend, backend))
+        helper = getattr(d, "helper_available", None)
+        if helper is not None:
+            lines.append("GNOME helper extension: " + ("active" if helper() else
+                                                       "not active — run `waterfall setup`, then log out and back in"))
+        lines.append("Screenshots: " + ("available" if d.can_capture() else "unavailable"))
+        st = claude_cli.status(self.settings.claude_path)
+        if st.cli_path:
+            lines.append(f"Claude Code: {st.version or 'installed'} at {st.cli_path}"
+                         + (", signed in" if st.logged_in else ", NOT signed in"))
+        else:
+            lines.append("Claude Code: not installed")
+        problem = setup_problem(self.settings, self.keys)
+        lines.append("Selected model: " + self.settings.model + (f" — {problem}" if problem else " — ready"))
+        return "\n".join(lines)
+
+    # MARK: Voice
+
+    def _toggle_voice(self):
+        from .voice import SpeechListener, availability, find_model
+        ok, why = availability(self.settings.voice_model_path)
+        if not ok:
+            self.bar.append("error", why)
+            return
+        if self.listener is not None and self.listener.is_listening:
+            self.listener.stop()
+            self.bar.set_listening(False)
+            return
+        b = self.bridge
+
+        def commit(text):
+            def apply():
+                self.bar.set_listening(False)
+                self.bar.field.clear()
+                self.bar.append("user", text, is_steer=self.bar.phase in Phase.BUSY)
+                self._submit(text)
+            b.call.emit(apply)
+
+        self.listener = SpeechListener(
+            find_model(self.settings.voice_model_path),
+            on_partial=lambda t: b.call.emit(lambda: self.bar.set_live_transcript(t)),
+            on_commit=commit,
+            on_level=lambda _lvl: None,
+            on_error=lambda e: b.call.emit(lambda: (self.bar.set_listening(False), self.bar.append("error", e))),
+            commit_pause=self.settings.voice_commit_pause)
+        self.listener.start()
+        self.bar.set_listening(True)
+        self.agent_thread.call(self._prewarm)
+
+    # MARK: IPC (`waterfall toggle`, `waterfall stop`)
+
+    def _start_ipc(self):
+        from PySide6.QtNetwork import QLocalServer
+        QLocalServer.removeServer(IPC_NAME)
+        self.ipc = QLocalServer()
+        self.ipc.setSocketOptions(QLocalServer.UserAccessOption)
+        self.ipc.newConnection.connect(self._ipc_connection)
+        if not self.ipc.listen(IPC_NAME):
+            log.warning("IPC listen failed: %s", self.ipc.errorString())
+
+    def _ipc_connection(self):
+        sock = self.ipc.nextPendingConnection()
+        if sock is None:
+            return
+
+        def read():
+            data = bytes(sock.readAll()).decode("utf-8", "replace").strip()
+            for line in data.splitlines():
+                self._ipc_command(line.strip())
+            sock.disconnectFromServer()
+
+        sock.readyRead.connect(read)
+
+    def _ipc_command(self, line: str):
+        cmd, _, arg = line.partition(" ")
+        if cmd == "toggle":
+            self.toggle()
+        elif cmd == "show":
+            self.bar.show_bar(True)
+            self.desktop.activate_own(APP_NAME)
+        elif cmd == "stop":
+            self.agent_thread.call(self.agent.stop)
+        elif cmd == "settings":
+            self.show_settings()
+        elif cmd == "submit" and arg:
+            self.bar.append("user", arg)
+            self._submit(arg)
+        elif cmd == "quit":
+            self.quit()
+
+    def quit(self):
+        def shutdown():
+            try:
+                self.agent.stop()
+                self.agent.session.shutdown()
+            except Exception:  # noqa: BLE001
+                pass
+        self.agent_thread.call(shutdown)
+        try:
+            self.desktop.close()
+        except Exception:  # noqa: BLE001
+            pass
+        self.qapp.quit()
+
+    def run(self) -> int:
+        import signal
+        signal.signal(signal.SIGINT, lambda *_: self.quit())
+        from PySide6.QtCore import QTimer
+        t = QTimer()
+        t.timeout.connect(lambda: None)  # lets Python handle SIGINT
+        t.start(250)
+        rc = self.qapp.exec()
+        self.agent_thread.stop()
+        return rc
+
+
+def send_ipc(command: str, timeout_ms: int = 800) -> bool:
+    """Sends a command to the running app; False when none is running."""
+    from PySide6.QtCore import QCoreApplication
+    from PySide6.QtNetwork import QLocalSocket
+    created = None
+    if QCoreApplication.instance() is None:
+        created = QCoreApplication([])
+    try:
+        s = QLocalSocket()
+        s.connectToServer(IPC_NAME)
+        if not s.waitForConnected(timeout_ms):
+            return False
+        s.write((command + "\n").encode("utf-8"))
+        s.flush()
+        s.waitForBytesWritten(timeout_ms)
+        s.disconnectFromServer()
+        return True
+    finally:
+        # The app may be launched next, and Qt allows only one application object per process.
+        if created is not None:
+            s = None
+            created.shutdown()
+            del created

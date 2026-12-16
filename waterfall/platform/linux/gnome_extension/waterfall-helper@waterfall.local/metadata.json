@@ -1,0 +1,7 @@
+{
+  "uuid": "waterfall-helper@waterfall.local",
+  "name": "Waterfall Helper",
+  "description": "Lets the Waterfall assistant see which window is in front and where it is (window geometry, focus and activation over D-Bus). Adds nothing to the screen.",
+  "shell-version": ["45", "46", "47", "48", "49"],
+  "version": 1
+}
