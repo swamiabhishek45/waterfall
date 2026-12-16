@@ -22,6 +22,11 @@ CLAUDE_PROVIDER_ID = "claude"
 MOUSE_SPEEDS = ["instant", "fast", "balanced", "deliberate"]
 SCREENSHOT_POLICIES = {"auto": "Automatic", "always": "On", "never": "Off"}
 SCREENSHOT_WIDTHS = [1024, 1280, 1568]
+QUIET_INSTRUCTIONS = (
+    "Work silently. Reply with action commands only, one per line, then `done`: no `say`, no explanations, no "
+    "narration of what you're doing, no confirmation that you did it. Use `say` only when you are blocked and "
+    "need something from the user (one short sentence), or when the user explicitly asked a question that needs "
+    "a spoken answer.")
 VOICE_ENGINES = {"auto": "Automatic (OpenAI if its key is set, else offline)", "openai": "OpenAI realtime",
                  "vosk": "Offline (Vosk)"}
 IMAGE_MODES = {"automatic": "Automatic (if the model reads images)", "always": "Always send", "never": "Never (text only)"}
@@ -111,6 +116,7 @@ class AppSettings:
     custom_instructions: str = ""
     claude_path: str = ""
     voice_model_path: str = ""
+    quiet: bool = False  # just act: no spoken or written replies (errors and safety questions still show)
     voice_handsfree: bool = False  # the mic stays on; every sentence is an instruction
     voice_wake_word: str = ""  # when set, only sentences starting with it are acted on
     voice_engine: str = "auto"  # auto (OpenAI when its key is set, else offline Vosk) | openai | vosk
@@ -270,8 +276,11 @@ class AppSettings:
         return "|".join([self.model, self.effort, base, img, self.custom_instructions, self.claude_path])
 
     def agent_settings(self) -> AgentSettings:
+        custom = self.custom_instructions
+        if self.quiet:
+            custom = (custom + "\n\n" if custom.strip() else "") + QUIET_INSTRUCTIONS
         return AgentSettings(model=self.model, effort=self.effort, max_steps_per_task=self.max_steps_per_task,
-                             screenshot_policy=self.screenshot_policy, custom_instructions=self.custom_instructions,
+                             screenshot_policy=self.screenshot_policy, custom_instructions=custom,
                              backend_key=self.backend_key(), instant_commands=self.instant_commands)
 
 

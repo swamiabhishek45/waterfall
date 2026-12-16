@@ -545,6 +545,9 @@ class WaterfallApp:
             self.overlay.task_ended(self.settings.keep_annotations)
 
     def _on_said(self, text: str):
+        if self.settings.quiet:
+            log.info("quiet mode, not shown: %s", text[:200])
+            return
         self.bar.append("agent", text)
         if self.settings.speak_replies:
             self._speaker().speak(text)

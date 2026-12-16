@@ -286,6 +286,7 @@ class LinuxDesktop(Desktop):
         self.ax = WorkerClient("waterfall.platform.linux.atspi_worker")
         self._apps_cache: Tuple[float, List[AppEntry]] = (0.0, [])
         self._last_front: Optional[WindowInfo] = None
+        self._overview_raised: Dict[str, float] = {}
         self._input_lock = threading.RLock()
         try:
             from . import mutter as m
@@ -909,7 +910,7 @@ class LinuxDesktop(Desktop):
         """Activates a window of a just-opened app (GNOME doesn't raise windows launched without a startup
         token from the shell). True when one was found."""
         if not self.helper_available():
-            return False
+            return self._raise_via_overview(app_name)
         want = normalize(app_name or "")
         for w in self.windows():
             if w.is_self:
@@ -957,6 +958,62 @@ class LinuxDesktop(Desktop):
         return OpenResult(True, f"opened {name}", pid=pid_box.get("pid"), app_name=name)
 
     # MARK: Clipboard
+
+    OVERVIEW_COOLDOWN = 6.0
+
+    def _raise_via_overview(self, app_name: Optional[str]) -> bool:
+        """Without the helper, GNOME on Wayland gives apps no way to raise another app's window. The shell's
+        own search can: tap Super, type the app's name, press Return (for a running app GNOME focuses its
+        window). Done at most once per app per OVERVIEW_COOLDOWN, since callers retry."""
+        if not (self.wayland and self.mutter is not None and app_name):
+            return False
+        name = self._friendly(app_name)
+        if not name or not all(self.can_type(c) for c in name):
+            return False
+        now = time.monotonic()
+        last = self._overview_raised.get(name.lower(), 0.0)
+        if now - last < self.OVERVIEW_COOLDOWN:
+            return False
+        self._overview_raised[name.lower()] = now
+        if self._overview_active() is None:
+            return False  # can't tell whether the overview opened: typing could land in the current app
+        log.info("raising %s through the GNOME overview search", name)
+        from ...core.actions import KeyModifier
+        if not self._overview_active():
+            self.modifier(KeyModifier.SUPER, True)
+            self.modifier(KeyModifier.SUPER, False)
+            deadline = time.monotonic() + 1.0
+            while not self._overview_active():
+                if time.monotonic() > deadline:
+                    return False  # it didn't open; type nothing
+                time.sleep(0.05)
+            time.sleep(0.25)  # the search entry takes focus as the overview animates in
+        for ch in name:
+            self.type_char(ch)
+            time.sleep(0.012)
+        time.sleep(0.7)  # search results
+        self.key("return", True)
+        self.key("return", False)
+        deadline = time.monotonic() + 1.0
+        while self._overview_active() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        if self._overview_active():
+            # Nothing matched, so the overview stayed open: close it.
+            self.key("escape", True)
+            self.key("escape", False)
+            return False
+        return True
+
+    def _overview_active(self) -> Optional[bool]:
+        """GNOME Shell's overview (Activities) state; None when it can't be read."""
+        try:
+            from gi.repository import Gio, GLib
+            bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+            r = bus.call_sync("org.gnome.Shell", "/org/gnome/Shell", "org.freedesktop.DBus.Properties", "Get",
+                              GLib.Variant("(ss)", ("org.gnome.Shell", "OverviewActive")), None, 0, 500, None)
+            return bool(r.unpack()[0])
+        except Exception:  # noqa: BLE001
+            return None
 
     def get_clipboard(self) -> Optional[str]:
         cmds = [["wl-paste", "--no-newline"]] if self.wayland else []
