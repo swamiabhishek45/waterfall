@@ -88,13 +88,25 @@ class InputRecorder:
 
 class TakeoverMonitor:
     """Notices the user grabbing the mouse or keyboard while the agent works (input that isn't Waterfall's),
-    and when they've been quiet again for a moment. Polls the session's idle time and the pointer."""
+    and when they've been quiet again for a moment.
+
+    Linux and Windows give no per-event view of other apps' input here, so this polls the session's idle
+    time (any input resets it, Waterfall's own included: input within QUIET_AFTER_INJECTION of an injection
+    is Waterfall's) and, where it is reliable, the pointer position. Like Freefall, a slight nudge of the
+    mouse is not a takeover: movement must add up to MOVEMENT_THRESHOLD px within MOVEMENT_MEMORY s, while
+    input without movement (a key, click or scroll) counts at once. Where the pointer can't be read (GNOME on
+    Wayland without the helper extension), input must go on for SUSTAINED s instead, so one jiggle or
+    touchpad brush doesn't stop the task."""
 
     POLL = 0.1
     QUIET_AFTER_INJECTION = 0.35
     MOVEMENT_THRESHOLD = 6.0
+    MOVEMENT_MEMORY = 0.5
     IDLE_DELAY = 1.2
-    RECENT_INPUT = 0.4  # idle time below this means the user is touching the mouse or keyboard right now
+    RECENT_INPUT = 0.4  # idle time below this means the user touched the mouse or keyboard just now
+    SUSTAINED = 0.25    # without a reliable pointer: inputs spread over this long count
+    SUSTAINED_WINDOW = 0.8
+    START_GRACE = 1.0   # input right after a task starts (letting go of the hotkey, leaving the mic button)
 
     def __init__(self, desktop: Desktop, recorder: InputRecorder, on_takeover: Callable[[], None],
                  on_idle: Callable[[], None]):
@@ -107,12 +119,22 @@ class TakeoverMonitor:
         self._last_real_input = 0.0
         self._task: Optional[asyncio.Task] = None
         self.enabled = True
+        self._reset_tracking()
+
+    def _reset_tracking(self) -> None:
+        self._active_since = time.monotonic()
+        self._last_input_at: Optional[float] = None  # when the latest user input happened (monotonic)
+        self._input_times: list = []                 # distinct user input times, recent ones
+        self._movement = 0.0
+        self._last_movement_at = 0.0
+        self._prev_pointer: Optional[Tuple[float, float]] = None
 
     def set_active(self, active: bool) -> None:
         if active == self.agent_active:
             return
         self.agent_active = active
         self.taken_over = False
+        self._reset_tracking()
         if active and self._task is None:
             self._task = asyncio.get_running_loop().create_task(self._run())
 
@@ -123,40 +145,73 @@ class TakeoverMonitor:
                 await asyncio.sleep(self.POLL)
                 if not self.enabled:
                     continue
-                user = await loop.run_in_executor(None, self._user_input_seen)
+                fresh, takeover = await loop.run_in_executor(None, self.poll)
                 now = time.monotonic()
-                if user:
+                if self.taken_over:
+                    if fresh:
+                        self._last_real_input = now
+                    elif now - self._last_real_input >= self.IDLE_DELAY:
+                        self.taken_over = False
+                        self._reset_tracking()
+                        self._active_since = 0.0  # no start grace on resume
+                        self.on_idle()
+                elif takeover and self.agent_active:
+                    self.taken_over = True
                     self._last_real_input = now
-                    if not self.taken_over and self.agent_active:
-                        self.taken_over = True
-                        self.on_takeover()
-                elif self.taken_over and now - self._last_real_input >= self.IDLE_DELAY:
-                    self.taken_over = False
-                    self.on_idle()
+                    self.on_takeover()
         finally:
             self._task = None
 
-    def _user_input_seen(self) -> bool:
-        since_injection = time.monotonic() - self.recorder.last_injection
-        if since_injection < self.QUIET_AFTER_INJECTION:
-            return False
+    def poll(self) -> Tuple[bool, bool]:
+        """(the user gave input since the last poll, that input amounts to a takeover)."""
+        now = time.monotonic()
+        last_injection = self.recorder.last_injection
+        try:
+            pointer = self.desktop.pointer() if self.desktop.pointer_reliable() else None
+        except Exception:  # noqa: BLE001
+            pointer = None
+        prev, self._prev_pointer = self._prev_pointer, pointer
+        if now - last_injection < self.QUIET_AFTER_INJECTION:
+            self._input_times.clear()
+            self._movement = 0.0
+            self._prev_pointer = None  # the agent moved it
+            return False, False
         try:
             idle = self.desktop.user_idle_seconds()
         except Exception:  # noqa: BLE001
             idle = None
-        if idle is not None:
-            # Input that is recent (seen in the last moment) and newer than Waterfall's own last input.
-            return idle < self.RECENT_INPUT and idle + 0.05 < since_injection - 0.15
-        if self.recorder.last_pointer is not None:
-            try:
-                x, y = self.desktop.pointer()
-            except Exception:  # noqa: BLE001
-                return False
-            lx, ly = self.recorder.last_pointer
-            if abs(x - lx) + abs(y - ly) > self.MOVEMENT_THRESHOLD:
-                self.recorder.last_pointer = (x, y)  # only further movement counts from now on
-                return True
-        return False
+
+        moved = 0.0
+        if pointer is not None and prev is not None:
+            moved = abs(pointer[0] - prev[0]) + abs(pointer[1] - prev[1])
+
+        if idle is None:
+            # No idle clock: only pointer movement can be seen.
+            fresh = moved > 0
+        else:
+            at = now - idle
+            fresh = idle < self.RECENT_INPUT and at > last_injection + 0.2 and (
+                self._last_input_at is None or at - self._last_input_at > 0.02)
+            if fresh:
+                self._last_input_at = at
+        if not fresh:
+            return False, False
+        if now - self._active_since < self.START_GRACE:
+            return True, False
+
+        if pointer is not None:
+            if moved == 0 and idle is not None:
+                return True, True  # input without movement: a key, click or scroll
+            if now - self._last_movement_at > self.MOVEMENT_MEMORY:
+                self._movement = 0.0
+            self._last_movement_at = now
+            self._movement += moved
+            return True, self._movement > self.MOVEMENT_THRESHOLD
+
+        # Pointer unknown: count input that goes on, not a single blip.
+        at = self._last_input_at if self._last_input_at is not None else now
+        self._input_times = [t for t in self._input_times if at - t <= self.SUSTAINED_WINDOW] + [at]
+        return True, self._input_times[-1] - self._input_times[0] >= self.SUSTAINED
 
 
 def make_bridge():

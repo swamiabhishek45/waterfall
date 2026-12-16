@@ -147,6 +147,7 @@ class RealtimeListener:
         cmd = recorder_command()
         if cmd is not None:
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL)
+            closing = threading.Event()  # set before we stop it: its exit code is then not an error
 
             def pump():
                 while True:
@@ -154,13 +155,16 @@ class RealtimeListener:
                     if not chunk:
                         break
                     out.put(chunk)
-                if proc.poll() not in (None, 0, -15) and not self._stop.is_set():
+                rc = proc.wait()
+                if not closing.is_set() and not self._stop.is_set():
                     err = (proc.stderr.read() or b"").decode("utf-8", "replace").strip()
-                    out.put(RuntimeError(f"{cmd[0]} stopped: {err[:200] or 'no microphone?'}"))
+                    out.put(RuntimeError(f"the microphone recorder ({cmd[0]}) stopped unexpectedly (exit {rc})"
+                                           + (f": {err[:200]}" if err else "")))
 
             threading.Thread(target=pump, name="waterfall-mic", daemon=True).start()
 
             def stop():
+                closing.set()
                 if proc.poll() is None:
                     proc.terminate()
                     try:

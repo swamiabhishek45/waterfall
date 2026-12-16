@@ -151,6 +151,10 @@ class Desktop:
     def element_state(self, ref: Any) -> Optional[RawElement]: return None
     def ancestors(self, ref: Any) -> Optional[List[Any]]: return None
     def can_type(self, ch: str) -> bool: return True
+    def pointer_reliable(self) -> bool:
+        """True when pointer() reports where the user's pointer really is (for takeover detection)."""
+        return False
+
     def ui_scale(self) -> float:
         """Screen pixels per Qt logical pixel (Windows display scaling); 1 elsewhere."""
         return 1.0

@@ -497,6 +497,10 @@ class LinuxDesktop(Desktop):
 
     # MARK: Input
 
+    def pointer_reliable(self) -> bool:
+        # On Wayland only the helper knows; XWayland's pointer is stale outside X11 windows.
+        return self.helper_available() or (self.x11 is not None and not self.wayland)
+
     def pointer(self) -> Tuple[float, float]:
         if self.helper_available():
             try:

@@ -297,6 +297,9 @@ class WindowsDesktop(Desktop):
 
     # MARK: Input
 
+    def pointer_reliable(self) -> bool:
+        return True
+
     def pointer(self) -> Tuple[float, float]:
         p = wintypes.POINT()
         if user32.GetCursorPos(ctypes.byref(p)):
