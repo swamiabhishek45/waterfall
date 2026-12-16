@@ -194,7 +194,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     sub = parser.add_subparsers(dest="command")
     for name, help_text in (("toggle", "show or hide the command bar"), ("show", "show the command bar"),
                             ("stop", "stop the running task"), ("settings", "open Settings"),
-                            ("quit", "quit the running app")):
+                            ("quit", "quit the running app"),
+                            ("voice", "start or stop listening (bind it to a key)")):
         sub.add_parser(name, help=help_text)
     p = sub.add_parser("submit", help="send an instruction to the running app")
     p.add_argument("text", nargs="+")
@@ -218,12 +219,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     _setup_logging(args.verbose)
 
     cmd = args.command
-    if cmd in ("toggle", "show", "stop", "settings", "quit"):
+    if cmd in ("toggle", "show", "stop", "settings", "quit", "voice"):
         from .app import send_ipc
         if send_ipc(cmd):
             return 0
-        if cmd in ("toggle", "show", "settings"):
-            return _launch_app()
+        if cmd in ("toggle", "show", "settings", "voice"):
+            return _launch_app(start_voice=cmd == "voice")
         print(f"{APP_NAME} isn't running", file=sys.stderr)
         return 1
     if cmd == "submit":
@@ -248,9 +249,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     return _launch_app()
 
 
-def _launch_app() -> int:
+def _launch_app(start_voice: bool = False) -> int:
     from .app import WaterfallApp
     app = WaterfallApp(sys.argv[:1])
+    if start_voice:
+        from PySide6.QtCore import QTimer
+        QTimer.singleShot(400, app._toggle_voice)
     return app.run()
 
 

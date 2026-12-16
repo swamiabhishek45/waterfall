@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFormLayout, QGrou
 
 from .. import APP_NAME
 from ..models.config import BACKEND_OPENCODE, preset_by_id
-from ..settings import (CLAUDE_MODELS, CLAUDE_PROVIDER_ID, IMAGE_MODES, MOUSE_SPEEDS, SCREENSHOT_POLICIES,
+from ..settings import (CLAUDE_MODELS, CLAUDE_PROVIDER_ID, IMAGE_MODES, MOUSE_SPEEDS, SCREENSHOT_POLICIES, VOICE_ENGINES,
                         SCREENSHOT_WIDTHS, AppSettings, KeyStore, api_model, provider_choices)
 
 
@@ -142,6 +142,11 @@ class SettingsWindow(QDialog):
         self.speak = QCheckBox("Speak replies aloud")
         self.speak.toggled.connect(lambda v: self._set(speak_replies=bool(v)))
         form.addRow(self.speak)
+        self.voice_engine = QComboBox()
+        for k, v in VOICE_ENGINES.items():
+            self.voice_engine.addItem(v, k)
+        self.voice_engine.currentIndexChanged.connect(lambda _: self._set(voice_engine=self.voice_engine.currentData()))
+        form.addRow("Voice", self.voice_engine)
         self.voice_model = QLineEdit()
         self.voice_model.setPlaceholderText("path to a Vosk model folder (optional)")
         self.voice_model.editingFinished.connect(lambda: self._set(voice_model_path=self.voice_model.text().strip()))
@@ -202,6 +207,7 @@ class SettingsWindow(QDialog):
         self.instant.setChecked(s.instant_commands)
         self.speak.setChecked(s.speak_replies)
         self.voice_model.setText(s.voice_model_path)
+        self.voice_engine.setCurrentIndex(max(0, self.voice_engine.findData(s.voice_engine)))
         self.anchor.setCurrentIndex(max(0, self.anchor.findData(s.bar_anchor)))
         if self.custom.toPlainText().strip() != s.custom_instructions:
             self.custom.setPlainText(s.custom_instructions)

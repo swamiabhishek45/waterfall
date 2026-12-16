@@ -22,6 +22,8 @@ CLAUDE_PROVIDER_ID = "claude"
 MOUSE_SPEEDS = ["instant", "fast", "balanced", "deliberate"]
 SCREENSHOT_POLICIES = {"auto": "Automatic", "always": "On", "never": "Off"}
 SCREENSHOT_WIDTHS = [1024, 1280, 1568]
+VOICE_ENGINES = {"auto": "Automatic (OpenAI if its key is set, else offline)", "openai": "OpenAI realtime",
+                 "vosk": "Offline (Vosk)"}
 IMAGE_MODES = {"automatic": "Automatic (if the model reads images)", "always": "Always send", "never": "Never (text only)"}
 CLAUDE_MODELS = [("haiku", "Fastest", "Claude Haiku 5.5 — lowest latency"),
                  ("sonnet", "Balanced", "Claude Sonnet 5.5 — smarter, still quick"),
@@ -109,6 +111,7 @@ class AppSettings:
     custom_instructions: str = ""
     claude_path: str = ""
     voice_model_path: str = ""
+    voice_engine: str = "auto"  # auto (OpenAI when its key is set, else offline Vosk) | openai | vosk
     voice_commit_pause: float = 0.7
     speak_replies: bool = False
     hotkey: str = "<Control><Alt>space"
@@ -155,6 +158,8 @@ class AppSettings:
             self.screenshot_width = 1280
         if not isinstance(self.max_steps_per_task, int) or self.max_steps_per_task <= 0:
             self.max_steps_per_task = 40
+        if self.voice_engine not in VOICE_ENGINES:
+            self.voice_engine = "auto"
         if not isinstance(self.voice_commit_pause, (int, float)) or self.voice_commit_pause <= 0:
             self.voice_commit_pause = 0.7
         if not self.model:

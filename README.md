@@ -83,7 +83,7 @@ sent.
 
 ```
 waterfall                     start the app (tray icon + command bar)
-waterfall toggle | show | stop | settings | quit
+waterfall toggle | show | stop | settings | quit | voice
 waterfall submit "…"          send an instruction to the running app
 waterfall run "…" [--yes]     run one task in this terminal, without the command bar
 waterfall dry-run "…"         let the model plan against the real screen; nothing is clicked or typed
@@ -97,12 +97,23 @@ Logs: `~/.local/share/waterfall/waterfall.log` (Linux), `%LOCALAPPDATA%\waterfal
 
 ## Voice
 
-`pip install -e .[voice]`, then download a [Vosk](https://alphacephei.com/vosk/models) model (e.g.
-`vosk-model-small-en-us-0.15`, 40 MB) and unzip it into `~/.local/share/waterfall/vosk-model/` (found
-automatically) or choose its folder in Settings. Recognition runs offline. On Linux the microphone is read with
-`pw-record` (PipeWire) or `arecord` (ALSA); on Windows with sounddevice. Click the microphone on the command bar
-and speak; a short pause sends the instruction. "Speak replies" reads the model's `say` lines aloud (`spd-say` /
-`espeak-ng` on Linux, the built-in voice on Windows).
+Click the microphone on the command bar, or press **Ctrl+Alt+V** (added by `waterfall setup`; the command is
+`waterfall voice`), and say what you want. A short pause sends it; Waterfall then does it. Turn on "Speak
+replies" in Settings to hear its answers.
+
+Settings → Voice picks the engine:
+
+- **OpenAI realtime** (chosen automatically when an OpenAI API key is set): your speech is streamed to OpenAI's
+  Realtime transcription (`gpt-realtime-whisper`, falling back to `gpt-4o-transcribe`) only while the mic is
+  on, so words appear while you talk and any language works. Replies are read with OpenAI's
+  `gpt-4o-mini-tts`. Billed per minute of audio by OpenAI. Needs `pip install -e .[voice]`.
+- **Offline (Vosk)**: nothing leaves the machine. `pip install -e .[voice]`, then unzip a
+  [Vosk model](https://alphacephei.com/vosk/models) (e.g. `vosk-model-small-en-us-0.15`, 40 MB) into
+  `~/.local/share/waterfall/vosk-model/` or choose its folder in Settings. Replies use `spd-say` / `espeak-ng`
+  (Linux) or the built-in Windows voice.
+
+On Linux the microphone is read with `pw-record` (PipeWire) or `arecord`, and replies are played with `pw-play`
+/ `aplay`; on Windows with sounddevice and the built-in player.
 
 ## Layout
 

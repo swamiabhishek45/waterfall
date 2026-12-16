@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -13,6 +14,7 @@ from . import APP_NAME
 
 EXT_UUID = "waterfall-helper@waterfall.local"
 KEYBINDING_PATH = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/waterfall/"
+VOICE_KEYBINDING_PATH = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/waterfall-voice/"
 CHROMIUM_DESKTOP_IDS = ["google-chrome", "google-chrome-beta", "chromium", "chromium-browser", "brave-browser",
                         "microsoft-edge", "vivaldi-stable", "code", "code-insiders", "cursor", "codium", "slack",
                         "discord", "obsidian", "signal-desktop", "spotify"]
@@ -36,12 +38,34 @@ def _gsettings(*args: str) -> Optional[str]:
     return r.stdout.strip() if r.returncode == 0 else None
 
 
-def _launcher_command() -> str:
+def _gstr(value: str) -> str:
+    """A string as GVariant text, which `gsettings set` parses (a bare value starting with a quote is misread)."""
+    return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
+
+
+def _launcher_argv() -> List[str]:
+    beside = os.path.join(os.path.dirname(sys.executable), "waterfall.exe" if os.name == "nt" else "waterfall")
+    if os.path.isfile(beside):
+        return [beside]  # this environment's own command
     exe = shutil.which("waterfall")
     if exe:
-        return exe
+        return [exe]
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    return f"env PYTHONPATH={root} {sys.executable} -m waterfall"
+    return ["env", f"PYTHONPATH={root}", sys.executable, "-m", "waterfall"]
+
+
+def _launcher_command() -> str:
+    """For GNOME shortcuts (parsed like a shell command line): paths with spaces are quoted."""
+    return " ".join(shlex.quote(a) for a in _launcher_argv())
+
+
+def _desktop_exec() -> str:
+    """For a .desktop Exec= line: arguments with spaces in double quotes, per the Desktop Entry spec."""
+    def q(a: str) -> str:
+        if not any(c in a for c in ' \t"`$\\'):
+            return a
+        return '"' + a.replace("\\", "\\\\").replace('"', '\\"').replace("`", "\\`").replace("$", "\\$") + '"'
+    return " ".join(q(a) for a in _launcher_argv())
 
 
 def _install_extension() -> str:
@@ -64,20 +88,25 @@ def _install_extension() -> str:
     return dest
 
 
-def _install_keybinding(binding: str) -> None:
+def _install_keybinding(binding: str, path: str = KEYBINDING_PATH, name: str = APP_NAME,
+                        command: str = "toggle") -> None:
     schema = "org.gnome.settings-daemon.plugins.media-keys"
     current = _gsettings("get", schema, "custom-keybindings") or "@as []"
     try:
         paths: List[str] = ast.literal_eval(current.replace("@as ", ""))
     except (ValueError, SyntaxError):
         paths = []
-    if KEYBINDING_PATH not in paths:
-        paths.append(KEYBINDING_PATH)
+    if path not in paths:
+        paths.append(path)
         _gsettings("set", schema, "custom-keybindings", str(paths))
-    rel = f"{schema}.custom-keybinding:{KEYBINDING_PATH}"
-    _gsettings("set", rel, "name", APP_NAME)
-    _gsettings("set", rel, "command", f"{_launcher_command()} toggle")
-    _gsettings("set", rel, "binding", binding)
+    rel = f"{schema}.custom-keybinding:{path}"
+    _gsettings("set", rel, "name", _gstr(name))
+    _gsettings("set", rel, "command", _gstr(f"{_launcher_command()} {command}"))
+    _gsettings("set", rel, "binding", _gstr(binding))
+
+
+def install_voice_keybinding(binding: str = "<Control><Alt>v") -> None:
+    _install_keybinding(binding, VOICE_KEYBINDING_PATH, f"{APP_NAME} voice", "voice")
 
 
 def _install_launcher() -> str:
@@ -90,7 +119,7 @@ def _install_launcher() -> str:
 Type=Application
 Name={APP_NAME}
 Comment=An AI that uses your computer
-Exec={_launcher_command()}
+Exec={_desktop_exec()}
 Icon={icon}
 Terminal=false
 Categories=Utility;
@@ -164,6 +193,9 @@ def run_setup(assume_yes: bool = False) -> int:
         if _ask("   Add the shortcut Ctrl+Alt+Space → waterfall toggle?", assume_yes):
             _install_keybinding("<Control><Alt>space")
             print("   Done (Settings → Keyboard → Custom Shortcuts lists it).\n")
+        if _ask("   Add the shortcut Ctrl+Alt+V → waterfall voice (start or stop listening)?", assume_yes):
+            install_voice_keybinding()
+            print("   Done.\n")
 
     print("4. App launcher entry (so Waterfall shows up in your app grid).")
     if _ask("   Add Waterfall to your applications?", assume_yes):

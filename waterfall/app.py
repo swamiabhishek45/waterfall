@@ -94,6 +94,7 @@ class TakeoverMonitor:
     QUIET_AFTER_INJECTION = 0.35
     MOVEMENT_THRESHOLD = 6.0
     IDLE_DELAY = 1.2
+    RECENT_INPUT = 0.4  # idle time below this means the user is touching the mouse or keyboard right now
 
     def __init__(self, desktop: Desktop, recorder: InputRecorder, on_takeover: Callable[[], None],
                  on_idle: Callable[[], None]):
@@ -143,15 +144,17 @@ class TakeoverMonitor:
             idle = self.desktop.user_idle_seconds()
         except Exception:  # noqa: BLE001
             idle = None
-        if idle is not None and idle + 0.05 < since_injection - 0.15:
-            return True
+        if idle is not None:
+            # Input that is recent (seen in the last moment) and newer than Waterfall's own last input.
+            return idle < self.RECENT_INPUT and idle + 0.05 < since_injection - 0.15
         if self.recorder.last_pointer is not None:
             try:
                 x, y = self.desktop.pointer()
             except Exception:  # noqa: BLE001
                 return False
             lx, ly = self.recorder.last_pointer
-            if abs(x - lx) + abs(y - ly) > self.MOVEMENT_THRESHOLD and idle is None:
+            if abs(x - lx) + abs(y - ly) > self.MOVEMENT_THRESHOLD:
+                self.recorder.last_pointer = (x, y)  # only further movement counts from now on
                 return True
         return False
 
@@ -364,6 +367,7 @@ class WaterfallApp:
         else:
             self.agent.settings_changed()
         self.bridge.call.emit(self._refresh_setup_hint)
+        self.bridge.call.emit(self._refresh_voice)
 
     # MARK: UI
 
@@ -429,9 +433,7 @@ class WaterfallApp:
             self.tray.show()
             self._tray_menu = menu
 
-        from .voice import availability
-        ok, why = availability(self.settings.voice_model_path)
-        self.bar.set_voice_available(ok, why)
+        self._refresh_voice()
         self._refresh_setup_hint()
         self.bar.show_bar(True)
         QTimer.singleShot(150, lambda: self.desktop.activate_own(APP_NAME))
@@ -480,10 +482,7 @@ class WaterfallApp:
     def _on_said(self, text: str):
         self.bar.append("agent", text)
         if self.settings.speak_replies:
-            if self.speaker is None:
-                from .voice import ReplySpeaker
-                self.speaker = ReplySpeaker()
-            self.speaker.speak(text)
+            self._speaker().speak(text)
 
     def _on_ask(self, question: str):
         self.bar.ask(question)
@@ -626,16 +625,51 @@ class WaterfallApp:
 
     # MARK: Voice
 
+    # MARK: Voice
+
+    def _voice_engine(self) -> str:
+        """openai or vosk, from the setting (auto: OpenAI when its key is set)."""
+        e = self.settings.voice_engine
+        if e == "auto":
+            return "openai" if self.keys.has("openai") else "vosk"
+        return e
+
+    def _voice_availability(self) -> Tuple[bool, str]:
+        if self._voice_engine() == "openai":
+            from .openai_voice import availability
+            return availability(self.keys.has("openai"))
+        from .voice import availability
+        return availability(self.settings.voice_model_path)
+
+    def _refresh_voice(self):
+        ok, why = self._voice_availability()
+        self.bar.set_voice_available(ok, why)
+
+    def _speaker(self):
+        from .voice import ReplySpeaker
+        want = "openai" if self._voice_engine() == "openai" and self.keys.has("openai") else "system"
+        if self.speaker is None or getattr(self, "_speaker_kind", None) != want:
+            if self.speaker is not None:
+                self.speaker.stop()
+            if want == "openai":
+                from .openai_voice import OpenAISpeaker
+                self.speaker = OpenAISpeaker(lambda: self.keys.get("openai"), fallback=ReplySpeaker())
+            else:
+                self.speaker = ReplySpeaker()
+            self._speaker_kind = want
+        return self.speaker
+
     def _toggle_voice(self):
-        from .voice import SpeechListener, availability, find_model
-        ok, why = availability(self.settings.voice_model_path)
-        if not ok:
-            self.bar.append("error", why)
-            return
         if self.listener is not None and self.listener.is_listening:
             self.listener.stop()
             self.bar.set_listening(False)
             return
+        ok, why = self._voice_availability()
+        if not ok:
+            self.bar.append("error", why)
+            return
+        if self.speaker is not None:
+            self.speaker.stop()  # don't transcribe our own voice
         b = self.bridge
 
         def commit(text):
@@ -646,13 +680,18 @@ class WaterfallApp:
                 self._submit(text)
             b.call.emit(apply)
 
-        self.listener = SpeechListener(
-            find_model(self.settings.voice_model_path),
+        callbacks = dict(
             on_partial=lambda t: b.call.emit(lambda: self.bar.set_live_transcript(t)),
             on_commit=commit,
             on_level=lambda _lvl: None,
             on_error=lambda e: b.call.emit(lambda: (self.bar.set_listening(False), self.bar.append("error", e))),
             commit_pause=self.settings.voice_commit_pause)
+        if self._voice_engine() == "openai":
+            from .openai_voice import RealtimeListener
+            self.listener = RealtimeListener(lambda: self.keys.get("openai"), **callbacks)
+        else:
+            from .voice import SpeechListener, find_model
+            self.listener = SpeechListener(find_model(self.settings.voice_model_path), **callbacks)
         self.listener.start()
         self.bar.set_listening(True)
         self.agent_thread.call(self._prewarm)
@@ -695,6 +734,10 @@ class WaterfallApp:
         elif cmd == "submit" and arg:
             self.bar.append("user", arg)
             self._submit(arg)
+        elif cmd == "voice":
+            if not self.bar.isVisible():
+                self.bar.show_bar(False)
+            self._toggle_voice()
         elif cmd == "quit":
             self.quit()
 
