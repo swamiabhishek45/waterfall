@@ -125,6 +125,7 @@ async def _run_task(task: str, dry: bool, auto_approve: bool, model: Optional[st
     except asyncio.TimeoutError:
         print("timed out", file=sys.stderr)
         agent.stop()
+        return 1
     finally:
         agent.session.shutdown()
         desktop.close()
@@ -158,20 +159,27 @@ async def _list_models(model: Optional[str]) -> int:
     if p is None:
         print("haiku\nsonnet\nopus")
         return 0
-    if p.backend == BACKEND_OPENCODE:
-        names = opencode.list_models()
-    elif p.backend == BACKEND_OLLAMA:
-        names = await http.ollama_models(settings.base_url(p))
-    else:
-        c = p.make_config(prompt.build(""), api_key=KeyStore().get(p.id), base_url=settings.custom_base_url(p))
-        names = await http.list_models(c, p.models_url)
+    try:
+        if p.backend == BACKEND_OPENCODE:
+            names = opencode.list_models()
+        elif p.backend == BACKEND_OLLAMA:
+            names = await http.ollama_models(settings.base_url(p))
+        else:
+            c = p.make_config(prompt.build(""), api_key=KeyStore().get(p.id), base_url=settings.custom_base_url(p))
+            names = await http.list_models(c, p.models_url)
+    except (opencode.OpenCodeError, http.ModelListingError) as error:
+        print(error, file=sys.stderr)
+        return 1
     print("\n".join(names))
     return 0
 
 
 def _doctor() -> int:
     from .models import claude_cli
+    from .models.factory import setup_problem
+    from .openai_voice import availability
     from .platform import get_desktop
+    from .settings import AppSettings, KeyStore
     d = get_desktop()
     print(f"{APP_NAME} {__version__} on {sys.platform}")
     print("accessibility:", "on" if d.accessibility_available() else "OFF")
@@ -184,6 +192,11 @@ def _doctor() -> int:
     st = claude_cli.status()
     print("claude code:", f"{st.version} at {st.cli_path}, signed in: {st.logged_in}" if st.cli_path else "not installed")
     d.close()
+    settings, keys = AppSettings.load(), KeyStore()
+    print("selected model:", settings.model)
+    print("model setup:", setup_problem(settings, keys) or "ready")
+    voice_ready, voice_problem = availability(keys.has("openai"))
+    print("OpenAI voice setup:", "ready" if voice_ready else voice_problem)
     return 0
 
 

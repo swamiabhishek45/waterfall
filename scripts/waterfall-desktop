@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+if [ -r .env ]; then
+    set -a
+    . ./.env
+    set +a
+fi
+exec .venv/bin/python -m waterfall "$@"

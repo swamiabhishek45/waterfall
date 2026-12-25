@@ -72,12 +72,27 @@ Pick one in Settings (tray icon → Settings, or the model menu on the command b
 |---|---|---|
 | Claude Code | your Claude subscription | uses the `claude` CLI if installed and signed in; Haiku / Sonnet / Opus |
 | OpenCode | none | free models through the `opencode` CLI |
-| Anthropic, OpenAI, Gemini, Groq, OpenRouter, DeepSeek, Kimi, MiniMax | API key | |
+| OpenAI | API key | Streams text and screenshot-based desktop guidance through the Responses API |
+| Anthropic, Gemini, Groq, OpenRouter, DeepSeek, Kimi, MiniMax | API key | |
 | Ollama, LM Studio | none | local; nothing leaves your machine |
 | Any Anthropic- or OpenAI-compatible API | optional | set the base URL |
 
 Models that cannot read images get the element list only; "Screenshots" in Settings controls when images are
 sent.
+
+### OpenAI and Skydive
+
+[Skydive](https://openai.com/index/meet-skydive/) runs in the ChatGPT desktop app for Mac and Windows.
+Waterfall provides a similar voice-and-text workflow on Linux and Windows using OpenAI's public API.
+It sends accessibility text and optional screenshots to the selected model, then runs commands through
+Waterfall's own desktop controls and confirmation prompts.
+
+In Waterfall Settings, select **OpenAI**, add a [platform API key](https://platform.openai.com/api-keys),
+and choose **gpt-6.1-terra** for visual desktop tasks or **gpt-6.3-astra** for more complex tasks.
+Use **Test connection** to check model access. For launches from a terminal,
+`WATERFALL_OPENAI_API_KEY` overrides the saved OpenAI key. `OPENAI_API_KEY` is a fallback when no key
+is saved. If you keep `WATERFALL_OPENAI_API_KEY` in the project's `.env` file, launch with
+`(set -a; . ./.env; .venv/bin/waterfall)`. OpenAI API billing applies.
 
 ## Command line
 
@@ -97,6 +112,12 @@ Logs: `~/.local/share/waterfall/waterfall.log` (Linux), `%LOCALAPPDATA%\waterfal
 
 ## Voice
 
+On GNOME, **Ctrl+Alt+Space** opens Waterfall and starts listening when hands-free mode is enabled.
+Press the same shortcut again, or click **×**, to quit and release the microphone. In hands-free mode,
+say “scroll down”, “scroll up”, “page down”, “page up”, or “stop” for an immediate command as the live
+transcript arrives. To submit another instruction while still speaking, finish the instruction with
+“go now”, for example “open Calculator, go now”. Model-driven actions still take time to plan.
+
 Click the microphone on the command bar, or press **Ctrl+Alt+V** (added by `waterfall setup`; the command is
 `waterfall voice`), and say what you want. A short pause sends it; Waterfall then does it. Turn on "Speak
 replies" in Settings to hear its answers.
@@ -104,8 +125,8 @@ replies" in Settings to hear its answers.
 Settings → Voice picks the engine:
 
 - **OpenAI realtime** (chosen automatically when an OpenAI API key is set): your speech is streamed to OpenAI's
-  Realtime transcription (`gpt-realtime-whisper`, falling back to `gpt-4o-transcribe`) only while the mic is
-  on, so words appear while you talk and any language works. Replies are read with OpenAI's
+  Realtime transcription, starting with `gpt-live-transcribe`, while listening. Words appear while you talk.
+  Waterfall submits the final transcript after you finish speaking. Replies are read with OpenAI's
   `gpt-4o-mini-tts`. Billed per minute of audio by OpenAI. Needs `pip install -e .[voice]`.
 - **Offline (Vosk)**: nothing leaves the machine. `pip install -e .[voice]`, then unzip a
   [Vosk model](https://alphacephei.com/vosk/models) (e.g. `vosk-model-small-en-us-0.15`, 40 MB) into

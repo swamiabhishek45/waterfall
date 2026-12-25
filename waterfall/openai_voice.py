@@ -27,11 +27,57 @@ RATE = 24000
 CHUNK_BYTES = RATE * 2 // 10  # 100 ms
 REALTIME_URL = "wss://api.openai.com/v1/realtime?intent=transcription"
 # Streaming models first (words arrive during speech); then models that transcribe on commit.
-TRANSCRIBE_MODELS = ["gpt-realtime-whisper", "gpt-live-transcribe", "gpt-4o-transcribe", "gpt-4o-mini-transcribe"]
+TRANSCRIBE_MODELS = ("gpt-live-transcribe", "gpt-realtime-whisper", "gpt-transcribe",
+                     "gpt-4o-transcribe", "gpt-4o-mini-transcribe")
 TTS_MODEL = "gpt-4o-mini-tts"
 TTS_VOICE = "alloy"
 NO_SPEECH_TIMEOUT = 10.0
 MAX_UTTERANCE = 45.0
+
+
+class TranscriptionRejected(Exception):
+    pass
+
+
+async def connect_transcriber(api_key: str, model_hint: Optional[str] = None, language: Optional[str] = None):
+    from websockets.asyncio.client import connect
+
+    async def configure(ws, model):
+        transcription = {"model": model}
+        if model == "gpt-live-transcribe":
+            transcription["delay"] = "low"
+        if language:
+            if model in ("gpt-live-transcribe", "gpt-transcribe"):
+                transcription["languages"] = [language]
+            else:
+                transcription["language"] = language
+        await ws.send(json.dumps({"type": "session.update", "session": {"type": "transcription", "audio": {"input": {
+            "format": {"type": "audio/pcm", "rate": RATE}, "transcription": transcription,
+            "noise_reduction": {"type": "near_field"}, "turn_detection": None}}}}))
+        while True:
+            event = json.loads(await ws.recv())
+            if event.get("type") == "session.updated":
+                return
+            if event.get("type") == "error":
+                raise TranscriptionRejected((event.get("error") or {}).get("message") or "Session update rejected")
+
+    models = ([model_hint] if model_hint else []) + [model for model in TRANSCRIBE_MODELS if model != model_hint]
+    last_error = None
+    for model in models:
+        ws = await connect(REALTIME_URL, additional_headers={"Authorization": f"Bearer {api_key}"},
+                           open_timeout=10, close_timeout=2)
+        accepted = False
+        try:
+            await asyncio.wait_for(configure(ws, model), 8)
+            accepted = True
+            return ws, model
+        except TranscriptionRejected as error:
+            last_error = error
+            log.info("Realtime session rejected for model %s", model)
+        finally:
+            if not accepted:
+                await ws.close()
+    raise RuntimeError(f"OpenAI didn't accept any transcription model ({last_error})")
 
 
 def recorder_command(rate: int = RATE) -> Optional[List[str]]:
@@ -184,47 +230,13 @@ class RealtimeListener:
 
     # MARK: Session
 
-    async def _connect(self, websockets, model: str):
-        ws = await websockets.connect(REALTIME_URL, additional_headers={"Authorization": f"Bearer {self.api_key_fn()}"},
-                                      max_size=None, open_timeout=10)
-        transcription = {"model": model}
-        if self.language:
-            transcription["language"] = self.language
-        await ws.send(json.dumps({"type": "session.update", "session": {"type": "transcription", "audio": {"input": {
-            "format": {"type": "audio/pcm", "rate": RATE},
-            "transcription": transcription,
-            "noise_reduction": {"type": "near_field"},
-            "turn_detection": None}}}}))
-        # Wait for the session to accept the model.
-        deadline = time.monotonic() + 8
-        while time.monotonic() < deadline:
-            ev = json.loads(await asyncio.wait_for(ws.recv(), 8))
-            if ev.get("type") == "session.updated":
-                return ws
-            if ev.get("type") == "error":
-                await ws.close()
-                raise ValueError((ev.get("error") or {}).get("message") or "rejected")
-        await ws.close()
-        raise TimeoutError("no answer from OpenAI")
-
     async def _main(self) -> None:
         stop_mic = None
         ws = None
         try:
-            import websockets
             mic: "queue.Queue" = queue.Queue()
             stop_mic = self._start_mic(mic)  # start at once: the first words must not be lost while connecting
-            last_error = None
-            for model in TRANSCRIBE_MODELS:
-                try:
-                    ws = await self._connect(websockets, model)
-                    self.model_in_use = model
-                    break
-                except ValueError as e:
-                    last_error = e
-                    log.info("transcription model %s unavailable: %s", model, e)
-            if ws is None:
-                raise RuntimeError(f"OpenAI didn't accept any transcription model ({last_error})")
+            ws, self.model_in_use = await connect_transcriber(self.api_key_fn(), self.model_in_use, self.language)
             await self._stream(ws, mic)
         except Exception as e:  # noqa: BLE001
             msg = str(e)
@@ -270,7 +282,7 @@ class RealtimeListener:
                     parts[item] = parts.get(item, "") + (ev.get("delta") or "")
                     self.on_partial(text_now())
                 elif t == "conversation.item.input_audio_transcription.completed":
-                    completed[item] = ev.get("transcript") or parts.get(item, "")
+                    completed[item] = ev.get("transcript") or ""
                     self.on_partial(text_now())
                     if committed.is_set():
                         done.set()
@@ -286,7 +298,10 @@ class RealtimeListener:
             while not self._stop.is_set():
                 if recv_task.done():
                     recv_task.result()  # surfaces a server error
-                    break
+                    raise RuntimeError("OpenAI closed the transcription session")
+                if not gate.heard and time.monotonic() - started > NO_SPEECH_TIMEOUT:
+                    self.on_error("Didn't hear anything — click the mic and speak again")
+                    return
                 try:
                     data = await loop.run_in_executor(None, lambda: mic.get(timeout=0.2))
                 except queue.Empty:
@@ -303,26 +318,28 @@ class RealtimeListener:
                     spoken_at = now
                 if ended or (spoken_at is not None and now - spoken_at > MAX_UTTERANCE):
                     break
-                if not gate.heard and now - started > NO_SPEECH_TIMEOUT:
-                    self.on_error("Didn't hear anything — click the mic and speak again")
-                    return
             if self._stop.is_set() and not gate.heard:
                 return
             committed.set()
             await ws.send(json.dumps({"type": "input_audio_buffer.commit"}))
-            if order and all(i in completed for i in order) and len(completed) == len(order):
-                done.set()
+            done_task = asyncio.create_task(done.wait())
             try:
-                await asyncio.wait_for(done.wait(), 8)
-            except asyncio.TimeoutError:
-                log.info("transcript completion timed out; using the words so far")
-            text = text_now()
+                finished, _ = await asyncio.wait((done_task, recv_task), timeout=8,
+                                                 return_when=asyncio.FIRST_COMPLETED)
+                if recv_task in finished:
+                    recv_task.result()
+                if not done.is_set():
+                    raise RuntimeError("OpenAI did not return a final transcript")
+            finally:
+                done_task.cancel()
+            text = " ".join(completed.get(item, "").strip() for item in order).strip()
             if text:
                 self.on_commit(text)
             elif gate.heard:
                 self.on_error("Couldn't make out what you said — try again")
         finally:
             recv_task.cancel()
+            await asyncio.gather(recv_task, return_exceptions=True)
 
 
 class OpenAISpeaker:

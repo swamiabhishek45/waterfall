@@ -19,7 +19,7 @@ import threading
 import time
 from typing import Callable, List, Optional
 
-from .openai_voice import CHUNK_BYTES, RATE, REALTIME_URL, TRANSCRIBE_MODELS, SpeechGate, _rms, recorder_command
+from .openai_voice import CHUNK_BYTES, RATE, SpeechGate, _rms, connect_transcriber, recorder_command
 
 log = logging.getLogger("waterfall.handsfree")
 
@@ -93,7 +93,6 @@ _BACKGROUND: set = set()  # background closes, kept referenced until done
 
 
 class _OpenAIUtterance:
-    WORDS_SETTLED = 0.6
     def __init__(self, api_key: str, model_hint: Optional[str], on_partial: Callable[[str], None]):
         self.api_key = api_key
         self.model_hint = model_hint
@@ -108,7 +107,6 @@ class _OpenAIUtterance:
         self.error: Optional[str] = None
         self._recv: Optional[asyncio.Task] = None
         self.opened_at = 0.0
-        self.last_delta_at = 0.0
 
     @property
     def alive(self) -> bool:
@@ -118,27 +116,9 @@ class _OpenAIUtterance:
         return clean_transcript(" ".join((self.completed.get(i) or self.parts.get(i, "")) for i in self.order))
 
     async def open(self) -> None:
-        import websockets
-        models = ([self.model_hint] if self.model_hint else []) + [m for m in TRANSCRIBE_MODELS if m != self.model_hint]
-        last = None
-        for model in models:
-            ws = await websockets.connect(REALTIME_URL, additional_headers={"Authorization": f"Bearer {self.api_key}"},
-                                          max_size=None, open_timeout=10, close_timeout=2)
-            await ws.send(json.dumps({"type": "session.update", "session": {"type": "transcription", "audio": {"input": {
-                "format": {"type": "audio/pcm", "rate": RATE}, "transcription": {"model": model},
-                "noise_reduction": {"type": "near_field"}, "turn_detection": None}}}}))
-            while True:
-                ev = json.loads(await asyncio.wait_for(ws.recv(), 8))
-                if ev.get("type") == "session.updated":
-                    self.ws, self.model = ws, model
-                    self.opened_at = time.monotonic()
-                    self._recv = asyncio.create_task(self._receive())
-                    return
-                if ev.get("type") == "error":
-                    last = (ev.get("error") or {}).get("message")
-                    await ws.close()
-                    break
-        raise RuntimeError(f"OpenAI didn't accept any transcription model ({last})")
+        self.ws, self.model = await connect_transcriber(self.api_key, self.model_hint)
+        self.opened_at = time.monotonic()
+        self._recv = asyncio.create_task(self._receive())
 
     async def _receive(self) -> None:
         try:
@@ -149,11 +129,10 @@ class _OpenAIUtterance:
                 if item and item not in self.order and t.startswith("conversation.item.input_audio_transcription"):
                     self.order.append(item)
                 if t == "conversation.item.input_audio_transcription.delta":
-                    self.last_delta_at = time.monotonic()
                     self.parts[item] = self.parts.get(item, "") + (ev.get("delta") or "")
                     self.on_partial(self.text())
                 elif t == "conversation.item.input_audio_transcription.completed":
-                    self.completed[item] = ev.get("transcript") or self.parts.get(item, "")
+                    self.completed[item] = ev.get("transcript") or ""
                     if self.committed:
                         self.done.set()
                 elif t in ("error", "conversation.item.input_audio_transcription.failed"):
@@ -161,9 +140,14 @@ class _OpenAIUtterance:
                     if err.get("code") != "input_audio_buffer_commit_empty":
                         self.error = err.get("message") or t
                     self.done.set()
+                    return
         except Exception as e:  # noqa: BLE001
             if not self.done.is_set():
                 self.error = str(e)
+                self.done.set()
+        else:
+            if not self.done.is_set():
+                self.error = "OpenAI closed the transcription session"
                 self.done.set()
 
     async def append(self, chunk: bytes) -> None:
@@ -171,22 +155,14 @@ class _OpenAIUtterance:
 
     async def finish(self) -> str:
         self.committed = True
-        committed_at = time.monotonic()
-        await self.ws.send(json.dumps({"type": "input_audio_buffer.commit"}))
-        # Streaming models deliver every word well before the "completed" event: take the text once words
-        # stop arriving (WORDS_SETTLED), or at completion, whichever is first.
-        while not self.done.is_set():
-            now = time.monotonic()
-            if now - committed_at > 8:
-                log.info("transcript completion timed out; using the words so far")
-                break
-            if self.text() and now - committed_at >= 0.3 and now - self.last_delta_at >= self.WORDS_SETTLED:
-                break
-            await asyncio.sleep(0.05)
-        self.close_soon()
-        if self.error and not self.text():
-            raise RuntimeError(self.error)
-        return self.text()
+        try:
+            await self.ws.send(json.dumps({"type": "input_audio_buffer.commit"}))
+            await asyncio.wait_for(self.done.wait(), 8)
+            if self.error:
+                raise RuntimeError(self.error)
+            return clean_transcript(" ".join(self.completed.get(item, "") for item in self.order))
+        finally:
+            self.close_soon()
 
     async def close(self) -> None:
         if self._recv is not None:
@@ -251,7 +227,7 @@ class HandsFreeListener:
         self.on_speaking = on_speaking
         self.on_error = on_error
         self.muted = muted
-        self.commit_pause = max(0.5, commit_pause)
+        self.commit_pause = max(0.3, commit_pause)
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._vosk_model = None
@@ -418,7 +394,7 @@ class HandsFreeListener:
                         log.warning("transcription failed: %s", e)
                         text = ""
                     self.on_speaking(False)
-                    if text and not is_noise(text):
+                    if text and not self._stop.is_set() and not is_noise(text):
                         self.on_utterance(text)
             if utt is not None:
                 try:

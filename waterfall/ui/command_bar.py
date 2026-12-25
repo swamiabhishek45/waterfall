@@ -219,6 +219,7 @@ class CommandBar(QWidget):
     submitted = Signal(str)
     stop_requested = Signal()
     confirm_answered = Signal(bool)
+    close_requested = Signal()
     voice_toggled = Signal()
     new_conversation = Signal()
     settings_requested = Signal()
@@ -338,11 +339,11 @@ class CommandBar(QWidget):
 
         self.min_button = QToolButton()
         self.min_button.setText("✕")
-        self.min_button.setToolTip(f"Hide ({self.hotkey_name} shows it again)")
+        self.min_button.setToolTip(f"Close Waterfall ({self.hotkey_name} opens it again)")
         self.min_button.setCursor(Qt.PointingHandCursor)
         self.min_button.setStyleSheet(f"QToolButton {{ background: transparent; border: none; color: {DIM}; font-size: 12px; }}"
                                       f"QToolButton:hover {{ color: {TEXT}; }}")
-        self.min_button.clicked.connect(self.hide_bar)
+        self.min_button.clicked.connect(lambda: self.close_requested.emit())
         row.addWidget(self.min_button)
         outer.addLayout(row)
 
@@ -592,7 +593,7 @@ class CommandBar(QWidget):
         elif r.dismiss_error:
             self.error_dismissed = True
         elif r.hide:
-            self.hide_bar()
+            self.close_requested.emit()
         self._refresh()
 
     def keyPressEvent(self, e: QKeyEvent):
@@ -649,8 +650,6 @@ class CommandBar(QWidget):
 
     def _collapse_finished(self):
         self.outcome = None
-        if self.auto_shown and not self.panel_is_key:
-            self.hide_bar()
         self._refresh()
 
     def _refresh_clock(self):
@@ -736,7 +735,7 @@ class CommandBar(QWidget):
         self.stop_button.setVisible(busy)
         self.model_button.setVisible(s in ("resting", "typing", "conversation", "finished", "error") or not busy)
         self.mic_button.setVisible(not busy or self.panel_is_key or getattr(self, "handsfree", False))
-        self.min_button.setVisible(not busy)
+        self.min_button.setVisible(True)
 
         # Sheet
         html = ""

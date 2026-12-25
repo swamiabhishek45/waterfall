@@ -6,6 +6,7 @@ import asyncio
 import dataclasses
 import logging
 import os
+import re
 import sys
 import threading
 import time
@@ -375,6 +376,7 @@ class WaterfallApp:
         self.listener = None
         self.handsfree = None
         self._handsfree_paused = False
+        self._live_command = ""
         self._build_agent()
         self._build_ui()
         self._start_ipc()
@@ -461,6 +463,7 @@ class WaterfallApp:
         b.mouse_through.connect(self._mouse_through)
         b.call.connect(lambda fn: fn())
 
+        self.bar.close_requested.connect(self.quit)
         self.bar.submitted.connect(self._submit)
         self.bar.retry_requested.connect(self._submit)
         self.bar.stop_requested.connect(lambda: self.agent_thread.call(self.agent.stop))
@@ -493,12 +496,12 @@ class WaterfallApp:
                 menu.addAction(a)
             self.tray.setContextMenu(menu)
             self.tray.setToolTip(APP_NAME)
-            self.tray.activated.connect(lambda reason: self.bar.toggle() if reason == QSystemTrayIcon.Trigger else None)
+            self.tray.activated.connect(lambda reason: self.toggle() if reason == QSystemTrayIcon.Trigger else None)
             self.tray.show()
             self._tray_menu = menu
 
         self._refresh_voice()
-        QTimer.singleShot(800, self._apply_handsfree)
+        QTimer.singleShot(0, self._apply_handsfree)
         self._refresh_setup_hint()
         self.bar.show_bar(True)
         QTimer.singleShot(150, lambda: self.desktop.activate_own(APP_NAME))
@@ -596,10 +599,7 @@ class WaterfallApp:
             self.bar.show_bar(False)
 
     def toggle(self):
-        self.bar.toggle()
-        if self.bar.isVisible():
-            from PySide6.QtCore import QTimer
-            QTimer.singleShot(60, lambda: self.desktop.activate_own(APP_NAME))
+        self.quit()
 
     def show_settings(self):
         from .ui.settings_window import SettingsWindow
@@ -785,11 +785,11 @@ class WaterfallApp:
             self.handsfree = HandsFreeListener(
                 self._voice_engine(), lambda: self.keys.get("openai"), find_model(self.settings.voice_model_path),
                 on_utterance=lambda t: b.call.emit(lambda: self._heard(t)),
-                on_partial=lambda t: b.call.emit(lambda: self.bar.set_live_transcript(t)),
+                on_partial=lambda t: b.call.emit(lambda: self._voice_partial(t)),
                 on_speaking=lambda on: b.call.emit(lambda: self._user_speaking(on)),
                 on_error=lambda e: b.call.emit(lambda: self._handsfree_error(e)),
                 muted=lambda: self.speaker is not None and getattr(self.speaker, "is_speaking", False),
-                commit_pause=max(0.8, self.settings.voice_commit_pause))
+                commit_pause=self.settings.voice_commit_pause)
             self.handsfree.start()
         elif not want and running:
             self.handsfree.stop()
@@ -807,19 +807,53 @@ class WaterfallApp:
             self.bar.set_handsfree(False, paused=False)
 
     def _user_speaking(self, on: bool):
+        if on:
+            self._live_command = ""
         if on and self.speaker is not None:
             self.speaker.stop()
         self.bar.set_listening(on)
         if not on and self.bar.field.text() and not self.bar.panel_is_key:
             self.bar.field.clear()
 
+    def _voice_partial(self, text: str):
+        from .handsfree import strip_wake_word
+        self.bar.set_live_transcript(text)
+        said = strip_wake_word(text, self.settings.voice_wake_word)
+        if not said or self._live_command or self.bar.confirmation is not None:
+            return
+        command = said.strip().lower().rstrip(".,!?")
+        marked = re.match(r"^(.+?)[, ]+go now\b", said.strip(), re.I)
+        if marked:
+            self._live_command = marked.group().lower()
+            self._dispatch_voice(marked.group(1))
+            return
+        if command == "stop" or (self.settings.instant_commands and self.bar.phase not in Phase.BUSY
+                                 and command in ("scroll up", "scroll down", "page up", "page down")):
+            self._live_command = command
+            self._dispatch_voice(command)
+
     def _heard(self, text: str):
         """A sentence from hands-free listening (Qt thread)."""
-        from .handsfree import confirmation_reply, is_stop_command, strip_wake_word
+        from .handsfree import strip_wake_word
         said = strip_wake_word(text, self.settings.voice_wake_word)
         self.bar.field.clear()
         if said is None or not said.strip():
             return
+        if self._live_command:
+            words = re.findall(r"[\w']+", self._live_command)
+            prefix = r"[^\w']+".join(re.escape(word) for word in words)
+            match = re.match(prefix + r"\b", said, re.I)
+            self._live_command = ""
+            if match:
+                said = said[match.end():].strip(" .,!?")
+                said = re.sub(r"^(?:and then|then|and)\b[, ]*", "", said, flags=re.I)
+                if not said:
+                    return
+        said = re.sub(r"[, ]+go now[.!?]*$", "", said, flags=re.I)
+        self._dispatch_voice(said)
+
+    def _dispatch_voice(self, said: str):
+        from .handsfree import confirmation_reply, is_stop_command
         if self.bar.confirmation is not None:
             answer = confirmation_reply(said)
             if answer is not None:
@@ -857,6 +891,8 @@ class WaterfallApp:
             sock.disconnectFromServer()
 
         sock.readyRead.connect(read)
+        if sock.bytesAvailable():
+            read()
 
     def _ipc_command(self, line: str):
         cmd, _, arg = line.partition(" ")
@@ -880,6 +916,8 @@ class WaterfallApp:
             self.quit()
 
     def quit(self):
+        if self.listener is not None:
+            self.listener.stop()
         if self.handsfree is not None:
             self.handsfree.stop()
         if self.speaker is not None:

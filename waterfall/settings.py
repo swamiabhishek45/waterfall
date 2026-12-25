@@ -336,9 +336,13 @@ class KeyStore:
             return {}
 
     def get(self, provider: str) -> str:
+        env = os.environ.get(f"WATERFALL_{provider.upper().replace('-', '_')}_API_KEY")
+        if provider == "openai" and env and env.strip():
+            return env.strip()
         if provider in self._cache:
             return self._cache[provider]
-        env = os.environ.get(f"WATERFALL_{provider.upper().replace('-', '_')}_API_KEY")
+        if not env and provider == "openai":
+            env = os.environ.get("OPENAI_API_KEY")
         value = ""
         if self._keyring is not None:
             try:
@@ -349,8 +353,8 @@ class KeyStore:
             value = self._read_file().get(provider, "")
         if not value and env:
             value = env
-        self._cache[provider] = value
-        return value
+        self._cache[provider] = value.strip()
+        return self._cache[provider]
 
     def set(self, provider: str, key: str) -> None:
         key = key.strip()

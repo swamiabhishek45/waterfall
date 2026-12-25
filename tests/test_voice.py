@@ -60,3 +60,17 @@ def test_wake_word():
 def test_noise_transcripts_are_ignored():
     assert is_noise("Thank you.") and is_noise("um") and is_noise("")
     assert not is_noise("Open YouTube")
+
+
+def test_live_voice_dispatch_deduplicates_final():
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from waterfall.app import WaterfallApp
+
+    app = SimpleNamespace(settings=SimpleNamespace(voice_wake_word="", instant_commands=True),
+                          bar=Mock(confirmation=None, phase="idle"), _live_command="", _dispatch_voice=Mock())
+    for partial in ("Open calculator", "Open calculator, go now", "Open calculator, go now."):
+        WaterfallApp._voice_partial(app, partial)
+    app._dispatch_voice.assert_called_once_with("Open calculator")
+    WaterfallApp._heard(app, "Open calculator go now.")
+    app._dispatch_voice.assert_called_once_with("Open calculator")

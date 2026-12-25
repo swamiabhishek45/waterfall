@@ -44,6 +44,10 @@ def _gstr(value: str) -> str:
 
 
 def _launcher_argv() -> List[str]:
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    launcher = os.path.join(root, "scripts", "waterfall-desktop")
+    if sys.platform.startswith("linux") and os.path.isfile(launcher) and os.path.isfile(os.path.join(root, ".venv/bin/python")):
+        return [launcher]
     beside = os.path.join(os.path.dirname(sys.executable), "waterfall.exe" if os.name == "nt" else "waterfall")
     if os.path.isfile(beside):
         return [beside]  # this environment's own command

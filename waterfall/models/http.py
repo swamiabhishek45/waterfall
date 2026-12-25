@@ -1,4 +1,4 @@
-"""Direct HTTP model backends: Anthropic Messages, OpenAI chat completions and Ollama /api/chat, streamed.
+"""Streamed HTTP backends for Anthropic, OpenAI, OpenAI-compatible APIs and Ollama.
 
 The session keeps the conversation itself and reports what it receives in the same event vocabulary as
 the Claude CLI, so the agent loop drives every backend the same way."""
@@ -265,7 +265,7 @@ def ollama_url(base: str, path: str) -> str:
 
 def _openai_root(base: str) -> str:
     s = _strip_slashes(base)
-    for suffix in ("/chat/completions", "/models"):
+    for suffix in ("/chat/completions", "/responses", "/models"):
         if s.endswith(suffix):
             s = s[: -len(suffix)]
     s = _strip_slashes(s)
@@ -280,6 +280,10 @@ def _openai_root(base: str) -> str:
 
 def openai_chat_url(base: str) -> str:
     return _openai_root(base) + "/chat/completions"
+
+
+def openai_generation_url(c: HTTPModelConfig) -> str:
+    return _openai_root(c.base_url) + "/responses" if c.use_responses else openai_chat_url(c.base_url)
 
 
 def openai_models_url(base: str) -> str:
@@ -396,6 +400,29 @@ def openai_body(plan: RequestPlan) -> Dict[str, Any]:
     return body
 
 
+def openai_responses_body(plan: RequestPlan) -> Dict[str, Any]:
+    c = plan.config
+    messages: List[Dict[str, Any]] = []
+    for message in plan.messages:
+        content: Any = message.joined_text or "…"
+        if message.role == "user" and message.images:
+            content = [
+                {"type": "input_image", "image_url": "data:image/jpeg;base64," + _b64(block.data),
+                 "detail": "auto"} if isinstance(block, Jpeg) else {"type": "input_text", "text": block}
+                for block in message.blocks if block
+            ]
+        messages.append({"role": message.role, "content": content})
+    body = {"model": c.model, "input": messages, "stream": True, "store": False,
+            "max_output_tokens": plan.output_token_limit}
+    if c.system_prompt:
+        body["instructions"] = c.system_prompt
+    if plan.sends_reasoning_field:
+        body["reasoning"] = {"effort": c.reasoning_effort}
+    if c.temperature is not None:
+        body["temperature"] = c.temperature
+    return body
+
+
 def ollama_body(plan: RequestPlan) -> Dict[str, Any]:
     c = plan.config
     msgs: List[Dict[str, Any]] = []
@@ -431,11 +458,12 @@ def chat_request(plan: RequestPlan) -> Request:
         headers["accept"] = "application/x-ndjson"
         return Request("POST", ollama_url(c.base_url, "/api/chat"), headers, _encode(ollama_body(p)), c.request_timeout)
     if c.backend == BACKEND_OPENAI:
-        url = openai_chat_url(c.base_url)
+        url = openai_generation_url(c)
         _apply_key(c, KEY_BEARER, url, headers)
         headers["content-type"] = "application/json"
         headers["accept"] = "text/event-stream"
-        return Request("POST", url, headers, _encode(openai_body(p)), c.request_timeout)
+        body = openai_responses_body(p) if c.use_responses else openai_body(p)
+        return Request("POST", url, headers, _encode(body), c.request_timeout)
     url = anthropic_messages_url(c.base_url)
     _apply_key(c, c.api_key_header or KEY_BOTH, url, headers)
     headers["anthropic-version"] = ANTHROPIC_VERSION
@@ -446,7 +474,7 @@ def chat_request(plan: RequestPlan) -> Request:
 
 def warm_up_request(c: HTTPModelConfig) -> Optional[Request]:
     if c.backend in (BACKEND_ANTHROPIC, BACKEND_OPENAI):
-        url = openai_chat_url(c.base_url) if c.backend == BACKEND_OPENAI else anthropic_messages_url(c.base_url)
+        url = openai_generation_url(c) if c.backend == BACKEND_OPENAI else anthropic_messages_url(c.base_url)
         return Request("HEAD", url, {}, None, 10)
     if c.backend == BACKEND_OLLAMA:
         return Request("POST", ollama_url(c.base_url, "/api/generate"), {"content-type": "application/json"},
@@ -1236,7 +1264,12 @@ async def _send(client, req: Request, plan: RequestPlan, emit, retry_after_box: 
         if b == BACKEND_OLLAMA:
             await _read_ollama(resp, emit)
         elif b == BACKEND_OPENAI:
-            if is_json:
+            if plan.config.use_responses:
+                if is_json:
+                    body = await _read_limited(resp, 64 * 1024)
+                    raise failure_from_json(_json_obj(body.decode("utf-8", "replace")) or {}, None) or ModelFailure("truncated")
+                await _read_openai_responses_sse(resp, emit)
+            elif is_json:
                 await _read_openai_json(resp, emit)
             else:
                 await _read_openai_sse(resp, ThinkTagFilter(ThinkTagFilter.may_open_untagged(plan.config.model)), emit)
@@ -1297,6 +1330,56 @@ async def _read_anthropic_json(resp, emit) -> None:
     if isinstance(obj.get("stop_reason"), str):
         emit(StreamEvent("stop", obj["stop_reason"]))
     emit(StreamEvent("finished"))
+
+
+async def _sse_messages(resp):
+    parser = SSEParser()
+    async for line in _lines(resp):
+        message = parser.feed(line)
+        if message is not None:
+            yield message
+    message = parser.finish()
+    if message is not None:
+        yield message
+
+
+async def _read_openai_responses_sse(resp, emit) -> None:
+    async for _, data in _sse_messages(resp):
+        obj = _json_obj(data)
+        if obj is None:
+            continue
+        kind = obj.get("type")
+        if kind == "response.created":
+            emit(StreamEvent("started"))
+        elif kind == "response.output_text.delta" and isinstance(obj.get("delta"), str):
+            emit(StreamEvent("text", obj["delta"]))
+        elif kind == "error":
+            raise failure_from_json({"error": obj}, None) or ModelFailure("api")
+        elif kind in ("response.completed", "response.incomplete", "response.failed"):
+            response = obj.get("response")
+            if not isinstance(response, dict):
+                raise ModelFailure("truncated")
+            usage = response.get("usage")
+            if isinstance(usage, dict):
+                details = usage.get("input_tokens_details")
+                cached = _jint(details.get("cached_tokens")) if isinstance(details, dict) else None
+                emit(StreamEvent("usage", Usage(_jint(usage.get("input_tokens")),
+                                                _jint(usage.get("output_tokens")), cached)))
+            if kind == "response.failed":
+                raise failure_from_json(response, None) or ModelFailure("api")
+            reason = "end_turn"
+            if kind == "response.incomplete":
+                details = response.get("incomplete_details") or {}
+                reason = {"max_output_tokens": "max_tokens", "content_filter": "refusal"}.get(details.get("reason"))
+                if reason != "max_tokens":
+                    raise ModelFailure("empty" if reason == "refusal" else "truncated", stop_reason=reason)
+            elif any(part.get("type") == "refusal" for item in response.get("output", [])
+                     if item.get("type") == "message" for part in item.get("content", [])):
+                raise ModelFailure("empty", stop_reason="refusal")
+            emit(StreamEvent("stop", reason))
+            emit(StreamEvent("finished"))
+            return
+    raise ModelFailure("truncated")
 
 
 async def _read_openai_sse(resp, filt: ThinkTagFilter, emit) -> None:

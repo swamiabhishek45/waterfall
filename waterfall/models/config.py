@@ -141,6 +141,7 @@ class HTTPModelConfig:
     history_token_budget: Optional[int] = None
     example_user: str = ""
     example_reply: str = ""
+    use_responses: bool = False
 
     def __post_init__(self) -> None:
         if self.api_key_header is None:
@@ -340,6 +341,7 @@ class ModelPreset:
     is_local: bool = False
     extra_headers: Tuple[Tuple[str, str], ...] = ()
     setup_note: str = ""
+    use_responses: bool = False
 
     @property
     def key_header(self) -> str:
@@ -358,7 +360,8 @@ class ModelPreset:
             api_key="" if self.backend == BACKEND_OLLAMA else api_key, system_prompt=system_prompt,
             api_key_header=self.key_header,
             reasoning_effort=effort_start(model, self.reasoning_effort, base),
-            sends_images=not self.is_text_only(model), extra_headers=dict(self.extra_headers))
+            sends_images=not self.is_text_only(model), extra_headers=dict(self.extra_headers),
+            use_responses=self.use_responses)
 
 
 CLAUDE_CODE = ModelPreset(
@@ -409,8 +412,9 @@ OPENROUTER = ModelPreset(
 
 OPENAI = ModelPreset(
     id="openai", title="OpenAI", backend=BACKEND_OPENAI, base_url="https://api.openai.com/v1",
-    default_model="gpt-5.4-mini", models=("gpt-5.4-mini", "gpt-5.4-nano", "gpt-6.3-astra"),
+    default_model="gpt-5.4-mini", models=("gpt-5.4-mini", "gpt-6.1-terra", "gpt-6.3-astra", "gpt-5.4-nano"),
     needs_api_key=True, key_help_url="https://platform.openai.com/api-keys", reasoning_effort="low",
+    use_responses=True,
     setup_note="Create an API key on the OpenAI platform; your account needs billing set up.")
 
 GEMINI = ModelPreset(
