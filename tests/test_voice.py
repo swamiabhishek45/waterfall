@@ -68,9 +68,27 @@ def test_live_voice_dispatch_deduplicates_final():
     from waterfall.app import WaterfallApp
 
     app = SimpleNamespace(settings=SimpleNamespace(voice_wake_word="", instant_commands=True),
-                          bar=Mock(confirmation=None, phase="idle"), _live_command="", _dispatch_voice=Mock())
+                          bar=Mock(confirmation=None, phase="idle"), _live_command="", _dispatch_voice=Mock(),
+                          _can_dispatch_live=lambda _: False)
     for partial in ("Open calculator", "Open calculator, go now", "Open calculator, go now."):
         WaterfallApp._voice_partial(app, partial)
     app._dispatch_voice.assert_called_once_with("Open calculator")
     WaterfallApp._heard(app, "Open calculator go now.")
     app._dispatch_voice.assert_called_once_with("Open calculator")
+
+
+def test_live_voice_opens_exact_installed_app_once():
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from waterfall.app import WaterfallApp
+    from waterfall.core.launch import AppEntry
+
+    app = SimpleNamespace(settings=SimpleNamespace(voice_wake_word="", instant_commands=True),
+                          bar=Mock(confirmation=None, phase="idle"), _live_command="", _dispatch_voice=Mock(),
+                          desktop=SimpleNamespace(installed_apps=lambda: [AppEntry("Calculator", ["calculator"], None)]))
+    app._can_dispatch_live = lambda command: WaterfallApp._can_dispatch_live(app, command)
+    for partial in ("Open", "Open Calc", "Open Calculator", "Open Calculator."):
+        WaterfallApp._voice_partial(app, partial)
+    app._dispatch_voice.assert_called_once_with("Open Calculator")
+    WaterfallApp._heard(app, "Open Calculator, please.")
+    app._dispatch_voice.assert_called_once_with("Open Calculator")

@@ -13,8 +13,10 @@ import time
 from typing import Any, Callable, Optional, Sequence, Tuple
 
 from . import APP_ID, APP_NAME
-from .core.actions import Rect
+from .core.actions import Open, Rect
 from .core.agent import AgentController, AgentUI, Phase, TurnMetrics
+from .core.instant import instant_actions
+from .core.launch import ALIASES, normalize
 from .executor import ActionExecutor, ExecutorHost, ResolvedAnnotation
 from .models.factory import backend_kind, make_session, setup_problem
 from .perception import PerceptionEngine
@@ -377,6 +379,7 @@ class WaterfallApp:
         self.handsfree = None
         self._handsfree_paused = False
         self._live_command = ""
+        self._closing = False
         self._build_agent()
         self._build_ui()
         self._start_ipc()
@@ -727,6 +730,10 @@ class WaterfallApp:
             self._speaker_kind = want
         return self.speaker
 
+    def _voice_callback(self, callback):
+        if not self._closing:
+            self.bridge.call.emit(lambda: None if self._closing else callback())
+
     def _toggle_voice(self):
         if self.settings.voice_handsfree:
             # The mic button / Ctrl+Alt+V pause and resume hands-free listening.
@@ -743,7 +750,6 @@ class WaterfallApp:
             return
         if self.speaker is not None:
             self.speaker.stop()  # don't transcribe our own voice
-        b = self.bridge
 
         def commit(text):
             def apply():
@@ -751,13 +757,13 @@ class WaterfallApp:
                 self.bar.field.clear()
                 self.bar.append("user", text, is_steer=self.bar.phase in Phase.BUSY)
                 self._submit(text)
-            b.call.emit(apply)
+            self._voice_callback(apply)
 
         callbacks = dict(
-            on_partial=lambda t: b.call.emit(lambda: self.bar.set_live_transcript(t)),
+            on_partial=lambda t: self._voice_callback(lambda: self.bar.set_live_transcript(t)),
             on_commit=commit,
             on_level=lambda _lvl: None,
-            on_error=lambda e: b.call.emit(lambda: (self.bar.set_listening(False), self.bar.append("error", e))),
+            on_error=lambda e: self._voice_callback(lambda: (self.bar.set_listening(False), self.bar.append("error", e))),
             commit_pause=self.settings.voice_commit_pause)
         if self._voice_engine() == "openai":
             from .openai_voice import RealtimeListener
@@ -781,13 +787,12 @@ class WaterfallApp:
                 self.listener.stop()
             from .handsfree import HandsFreeListener
             from .voice import find_model
-            b = self.bridge
             self.handsfree = HandsFreeListener(
                 self._voice_engine(), lambda: self.keys.get("openai"), find_model(self.settings.voice_model_path),
-                on_utterance=lambda t: b.call.emit(lambda: self._heard(t)),
-                on_partial=lambda t: b.call.emit(lambda: self._voice_partial(t)),
-                on_speaking=lambda on: b.call.emit(lambda: self._user_speaking(on)),
-                on_error=lambda e: b.call.emit(lambda: self._handsfree_error(e)),
+                on_utterance=lambda t: self._voice_callback(lambda: self._heard(t)),
+                on_partial=lambda t: self._voice_callback(lambda: self._voice_partial(t)),
+                on_speaking=lambda on: self._voice_callback(lambda: self._user_speaking(on)),
+                on_error=lambda e: self._voice_callback(lambda: self._handsfree_error(e)),
                 muted=lambda: self.speaker is not None and getattr(self.speaker, "is_speaking", False),
                 commit_pause=self.settings.voice_commit_pause)
             self.handsfree.start()
@@ -828,9 +833,21 @@ class WaterfallApp:
             self._dispatch_voice(marked.group(1))
             return
         if command == "stop" or (self.settings.instant_commands and self.bar.phase not in Phase.BUSY
-                                 and command in ("scroll up", "scroll down", "page up", "page down")):
+                                 and self._can_dispatch_live(command)):
             self._live_command = command
-            self._dispatch_voice(command)
+            self._dispatch_voice(said)
+
+    def _can_dispatch_live(self, command: str) -> bool:
+        if command in ("scroll up", "scroll down", "page up", "page down"):
+            return True
+        actions = instant_actions(command)
+        if not actions or not isinstance(actions[0], Open):
+            return False
+        target = actions[0].target
+        key = normalize(target)
+        alias = normalize(ALIASES.get(key, target))
+        matches = [app for app in self.desktop.installed_apps() if key in app.keys or alias in app.keys]
+        return len(matches) == 1
 
     def _heard(self, text: str):
         """A sentence from hands-free listening (Qt thread)."""
@@ -847,7 +864,7 @@ class WaterfallApp:
             if match:
                 said = said[match.end():].strip(" .,!?")
                 said = re.sub(r"^(?:and then|then|and)\b[, ]*", "", said, flags=re.I)
-                if not said:
+                if said.lower() in ("", "please", "for me", "go now"):
                     return
         said = re.sub(r"[, ]+go now[.!?]*$", "", said, flags=re.I)
         self._dispatch_voice(said)
@@ -916,6 +933,9 @@ class WaterfallApp:
             self.quit()
 
     def quit(self):
+        if self._closing:
+            return
+        self._closing = True
         if self.listener is not None:
             self.listener.stop()
         if self.handsfree is not None:

@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
 from ..core.actions import KeyCombo, KeyModifier, Rect
+from ..core.launch import AppEntry
 
 log = logging.getLogger("waterfall.platform")
 
@@ -160,6 +161,7 @@ class Desktop:
         return 1.0
 
     # Apps, files, URLs
+    def installed_apps(self) -> List[AppEntry]: return []
     def resolve_open(self, target: str) -> Any: raise NotImplementedError  # a core.launch.Resolution
     def open_resolved(self, resolution: Any, target: str) -> OpenResult: raise NotImplementedError
     def open(self, target: str) -> OpenResult: return self.open_resolved(self.resolve_open(target), target)

@@ -2,8 +2,7 @@
 
 An AI model that operates your Linux or Windows desktop in real time. Type or say what you want — "open
 Calculator and work out 17% of 2,340", "turn on dark mode", "reply to the last email from Sam" — and watch the
-model click, type and scroll for you. It is a cross-platform port of
-[Freefall](https://github.com/kendrekaran/freefall) (macOS, Swift) in Python and Qt.
+model click, type and scroll for you.
 
 How it works, in one paragraph: each step, Waterfall reads the frontmost window through the accessibility API
 (AT-SPI on Linux, UI Automation on Windows) into a numbered list of controls, optionally adds a screenshot, and
@@ -114,9 +113,10 @@ Logs: `~/.local/share/waterfall/waterfall.log` (Linux), `%LOCALAPPDATA%\waterfal
 
 On GNOME, **Ctrl+Alt+Space** opens Waterfall and starts listening when hands-free mode is enabled.
 Press the same shortcut again, or click **×**, to quit and release the microphone. In hands-free mode,
-say “scroll down”, “scroll up”, “page down”, “page up”, or “stop” for an immediate command as the live
-transcript arrives. To submit another instruction while still speaking, finish the instruction with
-“go now”, for example “open Calculator, go now”. Model-driven actions still take time to plan.
+say “open Calculator”, “scroll down”, “scroll up”, “page down”, “page up”, or “stop” to act as the live
+transcript arrives. App launches use an exact match against installed apps. Other instructions submit
+after a short pause. You can still say “go now” to submit one before the pause. Model-driven actions
+take time to plan.
 
 Click the microphone on the command bar, or press **Ctrl+Alt+V** (added by `waterfall setup`; the command is
 `waterfall voice`), and say what you want. A short pause sends it; Waterfall then does it. Turn on "Speak
@@ -161,4 +161,4 @@ tests/           pytest
 
 ## License
 
-MIT, like Freefall.
+MIT.
