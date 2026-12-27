@@ -149,7 +149,7 @@ class HTTPModelConfig:
         if self.prompt_caching is None:
             self.prompt_caching = self.backend == BACKEND_ANTHROPIC and is_anthropic_host(self.base_url)
         if self.compact_older_screens is None:
-            self.compact_older_screens = self.backend == BACKEND_OLLAMA or (
+            self.compact_older_screens = self.use_responses or self.backend == BACKEND_OLLAMA or (
                 self.backend == BACKEND_OPENAI and is_local_network(self.base_url))
 
     def __repr__(self) -> str:  # never print the key

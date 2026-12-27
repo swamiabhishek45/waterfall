@@ -245,6 +245,10 @@ class WindowsDesktop(Desktop):
         user32.EnumWindows(WNDENUMPROC(cb), 0)
         return [w for w in (self._info(h) for h in out) if w is not None]
 
+    def live_window(self) -> Optional[WindowInfo]:
+        hwnd = user32.GetForegroundWindow()
+        return self._info(hwnd) if hwnd else None
+
     def frontmost(self) -> Optional[WindowInfo]:
         hwnd = user32.GetForegroundWindow()
         if hwnd:

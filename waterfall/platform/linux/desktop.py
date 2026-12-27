@@ -413,6 +413,15 @@ class LinuxDesktop(Desktop):
             return [self._from_x11(w) for w in self.x11.client_list()]
         return []
 
+    def live_window(self) -> Optional[WindowInfo]:
+        if self.helper_available():
+            focused = self.helper.focused()
+            return self._from_helper(focused) if focused else None
+        if not self.wayland and self.x11 is not None:
+            active = self.x11.active()
+            return self._from_x11(active) if active else None
+        return None
+
     def frontmost(self) -> Optional[WindowInfo]:
         """The window the user is working in. Waterfall's own windows are skipped: the most recently used
         other window counts."""

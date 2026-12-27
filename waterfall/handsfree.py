@@ -236,9 +236,15 @@ LOCAL_COMMANDS = {"stop", "scroll up", "scroll down", "page up", "page down", "z
                   "next tab", "previous tab", "new tab", "open a new tab", "open new tab"}
 
 
-LOCAL_STARTS = {phrase.split()[0] for phrase in LOCAL_COMMANDS} | {
-    "open", "launch", "start", "switch", "please", "can", "could", "hey", "waterfall",
-}
+LOCAL_APP_VERBS = ("open ", "open up ", "launch ", "start ", "switch to ")
+LOCAL_PROBE_MS = 2500
+
+
+def app_command_grammar(model, apps: set[str]) -> str:
+    """Bias app names locally, with an unknown path for other speech."""
+    names = sorted(name for name in apps if 0 < len(name.split()) <= 3 and
+                   all(model.vosk_model_find_word(word) >= 0 for word in name.split()))
+    return json.dumps(["[unk]", *(verb + name for name in names for verb in LOCAL_APP_VERBS)])
 
 
 def local_command(text: str, apps: set[str]) -> bool:
@@ -247,7 +253,26 @@ def local_command(text: str, apps: set[str]) -> bool:
     if command in LOCAL_COMMANDS:
         return True
     return any(command.startswith(verb) and command[len(verb):] in apps
-               for verb in ("open ", "launch ", "start ", "switch to "))
+               for verb in LOCAL_APP_VERBS)
+
+
+def app_command_fallback(transcript: str, result: dict, apps: set[str]) -> str:
+    """Accept a focused decode only when the full-vocabulary pass corroborates it."""
+    from .core.instant import normalized
+    candidate = normalized(result.get("text", ""))
+    words = result.get("result", [])
+    if (not candidate or not local_command(candidate, apps) or "[unk]" in candidate or
+            len(words) != len(candidate.split()) or any(word.get("conf", 0) < 0.8 for word in words)):
+        return ""
+    heard = normalized(transcript)
+    # The general recognizer often gets the verb and misses the app name.
+    for verb in LOCAL_APP_VERBS:
+        if candidate.startswith(verb):
+            prefix = verb.rstrip()
+            if heard == prefix or (heard.startswith(verb) and len(heard.split()) <= len(candidate.split())
+                                   and not {"and", "then", "not", "don't"} & set(heard.split())):
+                return candidate
+    return ""
 
 
 class _VoskUtterance:
@@ -282,6 +307,25 @@ class _VoskUtterance:
 
     async def close(self) -> None:
         return None
+
+
+class MicrophoneQueue(queue.Queue):
+    """Single producer. On overload, mark a gap instead of joining unrelated words."""
+
+    def __init__(self):
+        super().__init__(maxsize=1500 // CHUNK_MS)
+
+    def put(self, item, block=True, timeout=None):
+        try:
+            super().put(item, block=False)
+        except queue.Full:
+            while True:
+                try:
+                    self.get_nowait()
+                except queue.Empty:
+                    break
+            super().put(None, block=False)
+            super().put(item, block=False)
 
 
 class HandsFreeListener:
@@ -372,6 +416,21 @@ class HandsFreeListener:
         self._vosk_model = vosk.Model(self.vosk_model_path)
         return self.local_apps()
 
+    def _decode_app(self, transcript, grammar, chunks, apps):
+        import vosk
+        recognizer = vosk.KaldiRecognizer(self._vosk_model, RATE, grammar)
+        recognizer.SetWords(True)
+        results = []
+        for chunk in chunks:
+            if recognizer.AcceptWaveform(chunk):
+                results.append(json.loads(recognizer.Result()))
+        results.append(json.loads(recognizer.FinalResult()))
+        combined = {
+            "text": " ".join(result.get("text", "") for result in results),
+            "result": [word for result in results for word in result.get("result", [])],
+        }
+        return app_command_fallback(transcript, combined, apps)
+
     def _new_utterance(self):
         if self.engine == "openai":
             return _OpenAIUtterance(self.api_key_fn(), self._model_hint, self.on_partial)
@@ -398,15 +457,19 @@ class HandsFreeListener:
         warm: Optional[asyncio.Future] = None
         retry_at = 0.0
         try:
-            mic: "queue.Queue" = queue.Queue()
+            mic = MicrophoneQueue()
+            discard_until_quiet = False
+            quiet_ms = 0
             stop_mic = self._start_mic(mic)
             loop = asyncio.get_running_loop()
             audio_filter = MicrophoneFilter()
             apps = None
+            grammar = None
             if self.engine == "openai" and self.local_apps and self.vosk_model_path:
                 warm = asyncio.create_task(self._prepare())
                 try:
                     apps = await asyncio.to_thread(self._local_setup)
+                    grammar = app_command_grammar(self._vosk_model, apps)
                     log.info("Local command recognition ready")
                 except Exception as error:
                     log.warning("Local recognition unavailable (%s), using configured service", type(error).__name__)
@@ -419,7 +482,22 @@ class HandsFreeListener:
             gate = SpeechGate(self.commit_pause)
             utt = None
             spoken_at = 0.0
+            last_voiced_at = 0.0
             muted_until = 0.0
+            utterance_number = 0
+
+            async def finish_cloud(current, number, committed_at):
+                try:
+                    text = await current.finish()
+                except Exception as error:
+                    log.warning("Transcription failed (%s)", type(error).__name__)
+                    return None
+                log.info("Voice final transcript %.0f ms after commit",
+                         (time.monotonic() - committed_at) * 1000)
+                if (number == utterance_number and not self._stop.is_set() and text and not is_noise(text)):
+                    self.on_utterance(text)
+                return current
+
             while not self._stop.is_set():
                 # Keep a transcriber connected and ready, so speech is transcribed as it's spoken.
                 if utt is None:
@@ -439,6 +517,18 @@ class HandsFreeListener:
                     data = await loop.run_in_executor(None, lambda: mic.get(timeout=0.2))
                 except queue.Empty:
                     continue
+                if data is None:
+                    # A stalled recognizer lost part of a sentence. Never execute its tail.
+                    if utt is not None:
+                        await utt.close()
+                        utt = None
+                    preroll.clear()
+                    buffered.clear()
+                    self.on_speaking(False)
+                    discard_until_quiet = True
+                    quiet_ms = 0
+                    log.warning("Voice backlog dropped. Waiting for silence.")
+                    continue
                 if isinstance(data, Exception):
                     raise data
                 now = time.monotonic()
@@ -452,7 +542,17 @@ class HandsFreeListener:
                     continue
                 data = audio_filter.process(data)
                 level = _rms(data)
+                if discard_until_quiet:
+                    quiet_ms = quiet_ms + CHUNK_MS if level <= gate.threshold() else 0
+                    if quiet_ms >= self.commit_pause * 1000:
+                        discard_until_quiet = False
+                        floor = gate.floor
+                        gate = SpeechGate(self.commit_pause)
+                        gate.floor = floor
+                    continue
                 was_heard = gate.heard
+                if level > gate.threshold():
+                    last_voiced_at = now
                 ended = gate.feed(level, CHUNK_MS)
                 if utt is None:
                     preroll.append(data)
@@ -460,6 +560,7 @@ class HandsFreeListener:
                         # Speech started: open the transcriber and send the lead-in.
                         self.on_speaking(True)
                         spoken_at = now
+                        utterance_number += 1
                         try:
                             if apps is not None:
                                 buffered = list(preroll)
@@ -467,7 +568,7 @@ class HandsFreeListener:
                             else:
                                 task, warm = warm, None
                                 utt = await task if task is not None else await self._prepare()
-                                if not utt.alive:
+                                if utt is None or not utt.alive:
                                     utt = await self._prepare()
                             for c in preroll:
                                 await utt.append(c)
@@ -486,16 +587,22 @@ class HandsFreeListener:
                 await utt.append(data)
                 if apps is not None and isinstance(utt, _VoskUtterance):
                     buffered.append(data)
-                    # Once the first word rules out a shortcut, stream the buffered lead-in.
-                    first = utt.partial.split(maxsplit=1)[0] if utt.partial else ""
-                    longer_request = first and first not in LOCAL_STARTS
-                    if ended or longer_request or len(buffered) * CHUNK_MS >= 2500:
+                    # Partial words can change as the recognizer hears the app name.
+                    if ended or len(buffered) * CHUNK_MS >= LOCAL_PROBE_MS:
                         local_text = await utt.finish()
+                        if ended and grammar and not local_command(local_text, apps):
+                            try:
+                                local_text = await asyncio.to_thread(self._decode_app, local_text, grammar, buffered, apps)
+                            except Exception as error:
+                                # Static-graph Vosk models may not support a runtime grammar.
+                                log.warning("App-name decoding unavailable (%s)", type(error).__name__)
+                                grammar = None
                         if ended and local_command(local_text, apps):
+                            log.info("Voice command recognized locally (last voiced chunk %.6f, recognition %.0f ms)",
+                                     last_voiced_at, (time.monotonic() - last_voiced_at) * 1000)
                             self.on_speaking(False)
                             if not self._stop.is_set():
                                 self.on_utterance(local_text)
-                            log.info("Voice command recognized locally")
                             utt = None
                             buffered.clear()
                             floor = gate.floor
@@ -503,9 +610,10 @@ class HandsFreeListener:
                             gate.floor = floor
                             continue
                         task, warm = warm, None
+                        log.info("Local voice probe did not match; using cloud transcription")
                         try:
                             utt = await task if task is not None else await self._prepare()
-                            if not utt.alive:
+                            if utt is None or not utt.alive:
                                 utt = await self._prepare()
                             for chunk in buffered:
                                 await utt.append(chunk)
@@ -523,11 +631,13 @@ class HandsFreeListener:
                     floor = gate.floor
                     gate = SpeechGate(self.commit_pause)
                     gate.floor = floor
+                    if isinstance(current, _OpenAIUtterance):
+                        # Continue reading the microphone while the service finalizes the transcript.
+                        self.on_speaking(False)
+                        warm = asyncio.create_task(finish_cloud(current, utterance_number, time.monotonic()))
+                        continue
                     try:
                         text = await current.finish()
-                        if self.engine == "openai":
-                            warm = loop.create_future()
-                            warm.set_result(current)
                         log.info("Voice final transcript %.0f ms after commit, silence threshold %.0f ms",
                                  (time.monotonic() - now) * 1000, self.commit_pause * 1000)
                     except Exception as e:  # noqa: BLE001
@@ -551,7 +661,8 @@ class HandsFreeListener:
             if warm is not None:
                 if warm.done() and not warm.cancelled() and warm.exception() is None:
                     try:
-                        await asyncio.wait_for(warm.result().close(), 0.3)
+                        if warm.result() is not None:
+                            await asyncio.wait_for(warm.result().close(), 0.3)
                     except Exception:  # noqa: BLE001  (shutting down: no need to wait for the goodbye)
                         pass
                 else:

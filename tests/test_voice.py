@@ -67,7 +67,7 @@ def test_live_voice_dispatch_deduplicates_final():
     from unittest.mock import Mock
     from waterfall.app import WaterfallApp
 
-    app = SimpleNamespace(settings=SimpleNamespace(voice_wake_word="", instant_commands=True),
+    app = SimpleNamespace(settings=SimpleNamespace(voice_wake_word="", instant_commands=True, restrict_window=False),
                           bar=Mock(confirmation=None, phase="idle"), _live_command="", _dispatch_voice=Mock(),
                           _can_dispatch_live=lambda _: False)
     for partial in ("Open calculator", "Open calculator, go now", "Open calculator, go now."):
@@ -83,7 +83,7 @@ def test_live_voice_opens_exact_installed_app_once():
     from waterfall.app import WaterfallApp
     from waterfall.core.launch import AppEntry
 
-    app = SimpleNamespace(settings=SimpleNamespace(voice_wake_word="", instant_commands=True),
+    app = SimpleNamespace(settings=SimpleNamespace(voice_wake_word="", instant_commands=True, restrict_window=False),
                           bar=Mock(confirmation=None, phase="idle"), _live_command="", _dispatch_voice=Mock(),
                           desktop=SimpleNamespace(installed_apps=lambda: [AppEntry("Calculator", ["calculator"], None)]))
     app._can_dispatch_live = lambda command: WaterfallApp._can_dispatch_live(app, command)
@@ -100,6 +100,8 @@ def test_speech_leaves_the_input_and_chat_history_alone():
 
     app = Mock()
     app.settings.voice_wake_word = ""
+    app.settings.restrict_window = False
+    app.settings.instant_commands = True
     app.bar.confirmation = None
     app.bar.phase = "idle"
     app._live_command = ""
@@ -143,3 +145,33 @@ def test_microphone_filter_recovers_from_startup_and_hum():
         gate.feed(level, CHUNK_MS)
     assert level < 100
     assert not gate.heard
+
+
+def test_restricted_voice_waits_for_complete_request():
+    from unittest.mock import Mock
+    from waterfall.app import WaterfallApp
+
+    app = Mock()
+    app.settings.voice_wake_word = ""
+    app.settings.instant_commands = True
+    app.settings.restrict_window = True
+    app.bar.confirmation = None
+    app.bar.phase = "idle"
+    app._live_command = ""
+    WaterfallApp._voice_partial(app, "Open Calculator")
+    app._dispatch_voice.assert_not_called()
+    WaterfallApp._voice_partial(app, "stop")
+    app._dispatch_voice.assert_called_once_with("stop")
+
+
+def test_app_grammar_fallback_requires_confident_words_and_launch_intent():
+    from waterfall.handsfree import app_command_fallback
+
+    apps = {"calculator"}
+    result = {"text": "open calculator", "result": [{"conf": .98}, {"conf": .96}]}
+    assert app_command_fallback("open calculates", result, apps) == "open calculator"
+    assert not app_command_fallback("close calculator", result, apps)
+    assert not app_command_fallback("open calculator and add two", result, apps)
+    assert not app_command_fallback("open not", result, apps)
+    assert not app_command_fallback("open", {**result, "result": [{"conf": .98}, {"conf": .6}]}, apps)
+    assert not app_command_fallback("open", {**result, "text": "open calculator [unk]"}, apps)

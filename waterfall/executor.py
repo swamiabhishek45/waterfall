@@ -34,7 +34,7 @@ from .core.agent import ActionExecuting
 from .core.checks import (BatchDrop, FocusRelation, address_bar_accepts, failure_drops_rest, keyboard_refusal_message,
                           set_focus_decide, set_preflight)
 from .core.launch import web_url
-from .core.observation import UIElementInfo, role_name
+from .core.observation import ScreenObservation, UIElementInfo, role_name
 from .core.risk import (LiveKeyTarget, disabled_refusal, is_guarded_key, label_change_matters, live_key_question,
                         password_confirm_covers)
 from .perception import PerceptionEngine, ResolvedElement
@@ -263,7 +263,10 @@ class ActionExecutor(ActionExecuting):
         self.delegate = None
         self._paused = False
         self._pause_event: Optional[asyncio.Event] = None
-        self._queue: List[Action] = []
+        self._queue: List[Tuple[Action, Optional[ScreenObservation]]] = []
+        self._frame = None
+        self._serial = asyncio.Lock()
+        self._retiring = set()
         self._worker: Optional[asyncio.Task] = None
         self._generation = 0
         self._idle: Optional[asyncio.Event] = None
@@ -305,7 +308,7 @@ class ActionExecutor(ActionExecuting):
             self._batch_drop.drop(action)
             log.info("Dropped %s after a failed or declined command", type(action).__name__.lower())
             return
-        self._queue.append(action)
+        self._queue.append((action, self.source_frame))
         self._start_worker()
 
     async def drain(self) -> None:
@@ -318,6 +321,8 @@ class ActionExecutor(ActionExecuting):
         self._generation += 1
         self._queue.clear()
         if self._worker is not None:
+            self._retiring.add(self._worker)
+            self._worker.add_done_callback(self._retiring.discard)
             self._worker.cancel()
         self._worker = None
         self._batch_drop = BatchDrop()
@@ -359,7 +364,16 @@ class ActionExecutor(ActionExecuting):
         gen = self._generation
         self._worker = asyncio.get_running_loop().create_task(self._run_queue(gen))
 
+    async def shutdown(self):
+        self.cancel_all()
+        await asyncio.gather(*self._retiring, return_exceptions=True)
+        self.close()
+
     async def _run_queue(self, gen: int) -> None:
+        async with self._serial:
+            await self._consume(gen)
+
+    async def _consume(self, gen: int) -> None:
         try:
             while gen == self._generation:
                 if self._paused:
@@ -368,11 +382,12 @@ class ActionExecutor(ActionExecuting):
                     continue
                 if not self._queue:
                     break
-                action = self._queue.pop(0)
+                action, self._frame = self._queue.pop(0)
                 await self._perform(action, gen)
         except asyncio.CancelledError:
             pass
         finally:
+            self._frame = None
             await self._release_held()
             if gen == self._generation:
                 self._worker = None
@@ -408,7 +423,7 @@ class ActionExecutor(ActionExecuting):
                 message = str(e)
                 self._add_feedback(message)
                 if failure_drops_rest(action):
-                    self._batch_drop.start_failed(action.short_description, self._queue)
+                    self._batch_drop.start_failed(action.short_description, [a for a, _ in self._queue])
                     self._queue.clear()
                 if self.delegate is not None:
                     self.delegate.executor_did_fail(action, message)
@@ -416,7 +431,7 @@ class ActionExecutor(ActionExecuting):
             outcome = "declined"
             if gen == self._generation:
                 self._add_feedback(f"User declined: {e}")
-                self._batch_drop.start_declined(self._queue)
+                self._batch_drop.start_declined([a for a, _ in self._queue])
                 self._queue.clear()
         except asyncio.CancelledError:
             raise
@@ -427,7 +442,7 @@ class ActionExecutor(ActionExecuting):
                 message = f"{type(action).__name__.lower()} failed: {e}"
                 self._add_feedback(message)
                 if failure_drops_rest(action):
-                    self._batch_drop.start_failed(action.short_description, self._queue)
+                    self._batch_drop.start_failed(action.short_description, [a for a, _ in self._queue])
                     self._queue.clear()
                 if self.delegate is not None:
                     self.delegate.executor_did_fail(action, message)
@@ -438,6 +453,10 @@ class ActionExecutor(ActionExecuting):
             self.delegate.executor_will_perform(action, description)
 
     async def _execute(self, action: Action, gen: int) -> None:
+        if self.restrict_window and action.touches_ui:
+            if isinstance(action, Open) or not self._frame:
+                raise _Failed("Opening apps and links is disabled in restricted window mode.")
+            await self._guard_frame()
         if isinstance(action, Click):
             mods = ""
             if action.modifiers:
@@ -459,6 +478,9 @@ class ActionExecutor(ActionExecuting):
 
             async def body():
                 await self._glide(start.point)
+                await self._recheck_element(start)
+                await self._recheck_element(end)
+                await self._guard_frame(start.point, end.point)
                 duration = max(0.2, self._glide_base() * 1.5)
                 self.host.move_agent_cursor(end.point, duration)
                 await self._drag(start.point, end.point, duration)
@@ -473,6 +495,7 @@ class ActionExecutor(ActionExecuting):
             async def body():
                 if point is not None:
                     await self._glide(point)
+                await self._guard_frame(here)
                 await self._scroll(point, action.dx, action.dy)
             await self._with_pass_through([here], body)
         elif isinstance(action, Type):
@@ -530,6 +553,8 @@ class ActionExecutor(ActionExecuting):
         return GLIDE_SECONDS.get(self.mouse_speed(), 0.18)
 
     async def _glide(self, point: Tuple[float, float]) -> None:
+        if self.restrict_window:
+            await self._guard_frame(point)
         start = await self._io(self.desktop.pointer)
         base = self._glide_base()
         distance = math.hypot(point[0] - start[0], point[1] - start[1])
@@ -557,24 +582,24 @@ class ActionExecutor(ActionExecuting):
 
     async def _press_mods(self, mods: Sequence[KeyModifier]) -> None:
         for m in mods:
-            await self._io(self.desktop.modifier, m, True)
             self._held_mods.append(m)
+            await self._io(self.desktop.modifier, m, True)
 
     async def _release_mods(self) -> None:
         while self._held_mods:
-            m = self._held_mods.pop()
-            await self._io(self.desktop.modifier, m, False)
+            await self._io(self.desktop.modifier, self._held_mods[-1], False)
+            self._held_mods.pop()
 
     async def _release_held(self) -> None:
         """Never leaves a button or key pressed after a cancellation."""
-        try:
-            while self._held_buttons:
-                await self._io(self.desktop.button, self._held_buttons.pop(), False)
-            while self._held_keys:
-                await self._io(self.desktop.key, self._held_keys.pop(), False)
-            await self._release_mods()
-        except Exception as e:  # noqa: BLE001
-            log.warning("releasing input failed: %s", e)
+        for held, method in ((self._held_buttons, "button"), (self._held_keys, "key"),
+                             (self._held_mods, "modifier")):
+            while held:
+                try:
+                    await self._io(getattr(self.desktop, method), held[-1], False)
+                except Exception:
+                    log.warning("Could not release %s", method)
+                held.pop()
 
     async def _click_at(self, point, button: MouseButton, count: int, modifiers: Tuple[KeyModifier, ...]) -> None:
         await self._io(self.desktop.move, point[0], point[1])
@@ -599,9 +624,8 @@ class ActionExecutor(ActionExecuting):
             await self._move_path(start, end, max(duration, 0.15))
             await asyncio.sleep(0.05)
         finally:
-            if "left" in self._held_buttons:
-                self._held_buttons.remove("left")
             await self._io(self.desktop.button, "left", False)
+            self._held_buttons.remove("left")
 
     async def _scroll(self, point, dx: int, dy: int) -> None:
         rx, ry = max(-1000, min(1000, dx)), max(-1000, min(1000, dy))
@@ -630,6 +654,8 @@ class ActionExecutor(ActionExecuting):
             for r in range(max(1, combo.repeat)):
                 if i > 0 or r > 0:
                     await asyncio.sleep(KEY_PRESS_GAP)
+                if self.restrict_window:
+                    await self._guard_frame()
                 await self._press_mods(combo.modifiers)
                 try:
                     self._held_keys.append(combo.key)
@@ -658,6 +684,8 @@ class ActionExecutor(ActionExecuting):
                 continue
             if i > 0:
                 await asyncio.sleep(KEY_PRESS_GAP if ch in "\n\t" else TYPING_GAP)
+            if self.restrict_window:
+                await self._guard_frame()
             ok = await self._io(self.desktop.type_char, ch)
             if not ok:
                 await self._paste(text[i:])
@@ -694,9 +722,42 @@ class ActionExecutor(ActionExecuting):
 
     # MARK: Pointer actions
 
+    async def _guard_frame(self, *points):
+        frame = self._frame
+        if not frame:
+            return
+        stale = _Failed(f"Target changed since frame {frame.frame_id}. Look again before acting.")
+        if self.restrict_window and any(not frame.window_frame or not frame.window_frame.contains(*p)
+                                        for p in points):
+            raise _Failed("Target outside the starting window.")
+        if points and frame.screenshot_jpeg and await self.perception.preview.changed(frame, points):
+            raise stale
+        if frame.pid or frame.window_id is not None:
+            lookup = self.desktop.live_window if self.restrict_window else self.desktop.frontmost
+            win = await self._io(lookup)
+            if (not win or win.is_self or (frame.pid and frame.pid != win.pid)
+                    or (frame.window_id is not None and frame.window_id != win.id)
+                    or (frame.window_frame and frame.window_frame != win.frame)
+                    or (frame.window_id is None and frame.window_title and win.title
+                        and frame.window_title != win.title)):
+                raise stale
+        latest = self.perception.last_observation
+        if frame.frame_id and (not latest or latest.frame_id != frame.frame_id):
+            raise stale
+
+    async def _recheck_element(self, target: _Resolved):
+        el = target.element
+        if el is not None and el.info.ref is not None:
+            frame = await self._current_frame(el)
+            if not frame or not frame.contains(*target.point):
+                raise _Failed(f"#{el.info.id} moved during input. Look again.")
+            await self._verify(el, el.info.id, require_enabled=True)
+
     async def _click(self, target: _Resolved, button: MouseButton, count: int, modifiers) -> None:
         async def body():
             await self._glide(target.point)
+            await self._recheck_element(target)
+            await self._guard_frame(target.point)
             el = target.element
             if (button == MouseButton.LEFT and count == 1 and not modifiers and el is not None and el.info.ref is not None
                     and (el.info.is_menu_bar_item or el.info.role in ("AXMenuItem", "AXMenuBarItem"))):
@@ -736,10 +797,14 @@ class ActionExecutor(ActionExecuting):
         if known_secure:
             await self._check_password_field(_Field(resolved.element.info.ref if resolved.element else None, None,
                                                     "secure"), gen)
+        if self.restrict_window:
+            await self._guard_frame(resolved.point)
         field = None if known_secure else await self._focus_without_clicking(resolved)
         if field is None:
             async def body():
                 await self._glide(resolved.point)
+                await self._recheck_element(resolved)
+                await self._guard_frame(resolved.point)
                 await self._click_at(resolved.point, MouseButton.LEFT, 1, ())
                 self.host.show_click_ripple(resolved.point)
                 await asyncio.sleep(CLICK_SETTLE)

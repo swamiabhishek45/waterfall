@@ -128,6 +128,8 @@ async def _run_task(task: str, dry: bool, auto_approve: bool, model: Optional[st
         return 1
     finally:
         agent.session.shutdown()
+        if not dry:
+            await executor.shutdown()
         desktop.close()
     return 1 if ui.error_text else 0
 

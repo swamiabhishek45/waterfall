@@ -1602,12 +1602,20 @@ class HTTPModelSession(ModelSession):
         self._queue.append((self._next_id, blocks))
         self._start_next()
 
+    def _forget_image(self) -> None:
+        # Only the latest user message can carry pixels. Drop them even if no next turn arrives.
+        if self._history and self._history[-1].role == "user":
+            blocks = self._history[-1].blocks
+            self._history[-1] = ChatMessage("user", [OMITTED_SCREENSHOT if isinstance(b, Jpeg) else b
+                                                     for b in blocks])
+
     def interrupt(self) -> None:
         turn = self._active
         if turn is None:
             return
         self._active = None
         turn.finished = True
+        self._forget_image()
         if turn.task:
             turn.task.cancel()
         if turn.text:
@@ -1687,6 +1695,7 @@ class HTTPModelSession(ModelSession):
                 c = self._valid_config()
             except ConfigError as e:
                 self._history = appending_user(blocks, self._history, False)
+                self._forget_image()
                 self._deliver_later(self._failure_events(str(e), 0, Usage()))
                 continue
             self._begin(tid, blocks, c)
@@ -1766,6 +1775,7 @@ class HTTPModelSession(ModelSession):
             self._fail(turn, ModelFailure("empty", stop_reason=turn.stop_reason))
             return
         turn.finished = True
+        self._forget_image()
         self._active = None
         self._history.append(ChatMessage("assistant", [turn.text]))
         hit_limit = turn.stop_reason in ("max_tokens", "length")
@@ -1781,6 +1791,7 @@ class HTTPModelSession(ModelSession):
 
     def _fail(self, turn: _ActiveTurn, error: BaseException) -> None:
         turn.finished = True
+        self._forget_image()
         self._active = None
         msg = failure_message(error, turn.effective_config)
         if isinstance(error, ModelFailure):

@@ -109,6 +109,10 @@ class Desktop:
     def primary_display(self) -> Rect: raise NotImplementedError
 
     # Windows
+    def live_window(self) -> Optional[WindowInfo]:
+        """Strict focus lookup without fallback to a previous window."""
+        return None
+
     def frontmost(self) -> Optional[WindowInfo]: raise NotImplementedError
     def windows(self) -> List[WindowInfo]: return []
     def activate(self, window: WindowInfo) -> bool: return False

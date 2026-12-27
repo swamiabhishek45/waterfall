@@ -51,6 +51,7 @@ class AgentSettings:
     settle_delay_ms: int = 120
     sparse_element_threshold: int = 12
     instant_commands: bool = True
+    restrict_window: bool = False
 
 
 @dataclass
@@ -75,6 +76,9 @@ class AgentUI:
 
 
 class Perceiving:
+    def watch_frame(self, frame: Optional[ScreenObservation]) -> None:
+        pass
+
     async def observe(self, include_screenshot: bool) -> ScreenObservation: raise NotImplementedError
 
     async def observe_if(self, needs: Callable[[ScreenObservation], bool]) -> ScreenObservation:
@@ -85,6 +89,8 @@ class Perceiving:
 
 
 class ActionExecuting:
+    source_frame: Optional[ScreenObservation] = None
+    restrict_window = False
     delegate: Any = None
     is_paused: bool = False
     opened_app_pid: Optional[int] = None
@@ -176,6 +182,9 @@ class AgentController:
         self.on_phase_change: Optional[Callable[[str], None]] = None
 
         self._phase = Phase.IDLE
+        self.active_seconds = 0.0
+        self._active_since = None
+        self._window = None
         self.last_metrics: Optional[TurnMetrics] = None
         self._generation = 0
         self._step_count = 0
@@ -221,6 +230,20 @@ class AgentController:
     def _set_phase(self, phase: str, error: Optional[str] = None) -> None:
         if phase == self._phase and phase != Phase.ERROR:
             return
+        now = time.monotonic()
+        if self._active_since is not None:
+            self.active_seconds += now - self._active_since
+        if self._phase not in Phase.BUSY:
+            self.active_seconds = 0.0
+        active = phase in (Phase.STARTING, Phase.THINKING, Phase.ACTING)
+        self._active_since = now if active else None
+        if not active:
+            self.perception.watch_frame(None)
+        if phase == Phase.PAUSED:
+            self.executor.source_frame = None
+        if phase not in Phase.BUSY:
+            log.info("Task active time %d ms", _ms(self.active_seconds))
+            self.executor.source_frame = None
         self._phase = phase
         self.ui.phase_changed(phase, error)
         if self.on_phase_change:
@@ -438,7 +461,10 @@ class AgentController:
 
     def _start_task(self, instruction: str, allow_instant: bool = True) -> None:
         current = self.settings()
-        if allow_instant and current.instant_commands:
+        self.executor.source_frame = None
+        self.executor.restrict_window = current.restrict_window
+        self._window = None
+        if allow_instant and current.instant_commands and not current.restrict_window:
             # Only keyboard shortcuts depend on the active application.
             text = instant.normalized(instruction)
             contextual = text in instant.GLOBAL_SHORTCUTS or text in instant.TAB_SHORTCUTS or text in instant.BROWSER_SHORTCUTS
@@ -475,7 +501,8 @@ class AgentController:
         was_running = self.session.is_running
         stale = self._last_activity is not None and time.monotonic() - self._last_activity > self.STALE_CONVERSATION
         launched_differently = self._launch_settings is not None and not self._same_launch(self._launch_settings, current)
-        if was_running and (self._needs_restart or stale or launched_differently or self._conversation_too_long):
+        if was_running and (self._needs_restart or stale or launched_differently or self._conversation_too_long
+                            or (current.restrict_window and self._conversation_turns)):
             self.session.restart()
             self._reset_conversation()
         else:
@@ -601,6 +628,9 @@ class AgentController:
     async def _observe_and_send(self, outgoing: _Outgoing, want_screenshot: bool, gen: int,
                                 settle: Optional[Tuple[checks.SettlePlan, float]] = None) -> None:
         current = self.settings()
+        if self.executor.restrict_window:
+            from dataclasses import replace
+            current = replace(current, screenshot_policy="never")
         started = time.monotonic()
         obs = await self._observe_once(current, want_screenshot, gen)
         if obs is None:
@@ -673,6 +703,14 @@ class AgentController:
 
     def _send(self, outgoing: _Outgoing, obs: ScreenObservation, perception_ms: int,
               settle_ms: Optional[int] = None) -> None:
+        if self.executor.restrict_window:
+            identity = (obs.pid, obs.window_id)
+            if not obs.pid or obs.window_id is None or (self._window and identity != self._window):
+                self._end_with_error("Starting window changed or cannot be identified. Task stopped.")
+                return
+            self._window = identity
+            obs = obs.without_screenshot()
+            obs.running_apps = [obs.app_name]
         if outgoing.kind == "task":
             if self._unsent_task is None:
                 return
@@ -707,6 +745,8 @@ class AgentController:
             self._fail(e)
             return
         self._screen_for_gate = obs.without_screenshot()
+        self.executor.source_frame = obs
+        self.perception.watch_frame(obs)
         if outgoing.kind == "task":
             self._unsent_task = None
         elif outgoing.kind == "steer":
@@ -1062,7 +1102,7 @@ class AgentController:
     @staticmethod
     def _same_launch(a: AgentSettings, b: AgentSettings) -> bool:
         return (a.model == b.model and a.effort == b.effort and a.custom_instructions == b.custom_instructions
-                and a.backend_key == b.backend_key)
+                and a.backend_key == b.backend_key and a.restrict_window == b.restrict_window)
 
 
 

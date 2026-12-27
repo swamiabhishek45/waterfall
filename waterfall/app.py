@@ -106,15 +106,15 @@ class TakeoverMonitor:
     Wayland without the helper extension), input must go on for SUSTAINED s instead, so one jiggle or
     touchpad brush doesn't stop the task."""
 
-    POLL = 0.1
-    QUIET_AFTER_INJECTION = 0.35
+    POLL = 0.05
+    QUIET_AFTER_INJECTION = 0.12
     MOVEMENT_THRESHOLD = 6.0
     MOVEMENT_MEMORY = 0.5
     IDLE_DELAY = 1.2
     RECENT_INPUT = 0.4  # idle time below this means the user touched the mouse or keyboard just now
     SUSTAINED = 0.25    # without a reliable pointer: inputs spread over this long count
     SUSTAINED_WINDOW = 0.8
-    START_GRACE = 1.0   # input right after a task starts (letting go of the hotkey, leaving the mic button)
+    START_GRACE = 0.25   # input right after a task starts (letting go of the hotkey, leaving the mic button)
 
     def __init__(self, desktop: Desktop, recorder: InputRecorder, on_takeover: Callable[[], None],
                  on_idle: Callable[[], None]):
@@ -198,7 +198,7 @@ class TakeoverMonitor:
             fresh = moved > 0
         else:
             at = now - idle
-            fresh = idle < self.RECENT_INPUT and at > last_injection + 0.2 and (
+            fresh = idle < self.RECENT_INPUT and at > last_injection + 0.06 and (
                 self._last_input_at is None or at - self._last_input_at > 0.02)
             if fresh:
                 self._last_input_at = at
@@ -845,7 +845,8 @@ class WaterfallApp:
             self._live_command = marked.group().lower()
             self._dispatch_voice(marked.group(1))
             return
-        if command == "stop" or (self.settings.instant_commands and self.bar.phase not in Phase.BUSY
+        if command == "stop" or (self.settings.instant_commands and not self.settings.restrict_window
+                                 and self.bar.phase not in Phase.BUSY
                                  and self._can_dispatch_live(command)):
             self._live_command = command
             self._dispatch_voice(said.strip().rstrip(".,!?"))
@@ -953,13 +954,17 @@ class WaterfallApp:
         if self.speaker is not None:
             self.speaker.stop()
 
-        def shutdown():
+        async def shutdown():
             try:
                 self.agent.stop()
                 self.agent.session.shutdown()
             except Exception:  # noqa: BLE001
                 pass
-        self.agent_thread.call(shutdown)
+            await self.executor.shutdown()
+        try:
+            self.agent_thread.run(shutdown()).result(timeout=1.5)
+        except Exception:
+            log.warning("Input shutdown did not complete cleanly")
         try:
             self.desktop.close()
         except Exception:  # noqa: BLE001

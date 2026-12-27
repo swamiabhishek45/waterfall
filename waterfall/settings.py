@@ -125,6 +125,7 @@ class AppSettings:
     hotkey: str = "<Control><Alt>space"
     keep_annotations: bool = True
     pause_on_user_input: bool = True
+    restrict_window: bool = False
     instant_commands: bool = True
     has_completed_onboarding: bool = False
     bar_anchor: str = "center"
@@ -281,7 +282,8 @@ class AppSettings:
             custom = (custom + "\n\n" if custom.strip() else "") + QUIET_INSTRUCTIONS
         return AgentSettings(model=self.model, effort=self.effort, max_steps_per_task=self.max_steps_per_task,
                              screenshot_policy=self.screenshot_policy, custom_instructions=custom,
-                             backend_key=self.backend_key(), instant_commands=self.instant_commands)
+                             backend_key=self.backend_key(), instant_commands=self.instant_commands,
+                             restrict_window=self.restrict_window)
 
 
 def provider_choices() -> List[ModelPreset]:

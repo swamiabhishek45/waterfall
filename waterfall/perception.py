@@ -13,6 +13,7 @@ from .core.actions import Rect
 from .core.agent import Perceiving
 from .core.observation import (Canvas, ElementLayer, ScreenObservation, SelectionEntry, Tier, UIElementInfo,
                                choose_elements, reading_order)
+from .frames import Preview
 from .platform.base import AXSnapshot, Desktop, RawElement, WindowInfo
 
 log = logging.getLogger("waterfall.perception")
@@ -50,7 +51,17 @@ class PerceptionEngine(Perceiving):
         self._resolved: Dict[int, ResolvedElement] = {}
         self._issued = 0
         self._published = 0
-        self._lock = asyncio.Lock()
+        self.preview = Preview(self._preview)
+
+    def _preview(self):
+        c = self.current_canvas
+        try:
+            return self.desktop.capture_jpeg(c.display, c.width, c.height, JPEG_QUALITY)
+        except Exception:
+            return None
+
+    def watch_frame(self, frame):
+        self.preview.watch(frame)
 
     # MARK: Element resolving
 
@@ -84,6 +95,7 @@ class PerceptionEngine(Perceiving):
     async def _observe(self, needs: Callable[[ScreenObservation], bool], up_front: bool) -> ScreenObservation:
         loop = asyncio.get_running_loop()
         started = time.monotonic()
+        self.watch_frame(None)
         self._issued += 1
         seq = self._issued
         d = self.desktop
@@ -121,6 +133,7 @@ class PerceptionEngine(Perceiving):
             if a and a not in running and a.lower() != "waterfall":
                 running.append(a)
         obs = ScreenObservation(
+            frame_id=seq, window_id=win.id if win else None, window_frame=win.frame if win else None,
             app_name=app_name, canvas=canvas, bundle_id=(win.app_id if win else None) or (snap.app_name or None),
             pid=(win.pid if win else 0) or snap.pid, window_title=(snap.window_title or (win.title if win else None)) or None,
             elements=elements, cursor=cursor, screenshot_jpeg=None, running_apps=running,
@@ -133,7 +146,7 @@ class PerceptionEngine(Perceiving):
         obs.capture_ms = int((time.monotonic() - started) * 1000)
         if seq > self._published:
             self._published = seq
-            self.last_observation = obs
+            self.last_observation = obs.without_screenshot()
             self.current_canvas = canvas
             self._resolved = resolved
         return obs

@@ -168,3 +168,15 @@ def test_handsfree_submits_the_final_transcript(monkeypatch):
 
     assert asyncio.run(run()) == "open Files and show Downloads"
     assert partials == ["open files"]
+
+
+def test_screen_pixels_released_and_older_elements_compacted():
+    from waterfall.models.http import HTTPModelSession, appending_user, OMITTED_SCREENSHOT
+    plan = openai_plan()
+    session = HTTPModelSession(lambda: plan.config)
+    session._history = [ChatMessage("user", [Jpeg(b"pixels"), "<screen>\n#1 button\n</screen>"])]
+    session._forget_image()
+    assert not session._history[0].images
+    assert OMITTED_SCREENSHOT in session._history[0].blocks
+    history = appending_user(["next"], session._history, plan.config.compact_older_screens)
+    assert "#1 button" not in history[0].joined_text

@@ -109,6 +109,26 @@ waterfall setup               Linux desktop integration (asks before each change
 
 Logs: `~/.local/share/waterfall/waterfall.log` (Linux), `%LOCALAPPDATA%\waterfall\waterfall.log` (Windows).
 
+## Real-time control
+
+Waterfall reads native accessibility controls and optionally a display screenshot. While the model
+works on a screenshot, a separate local preview keeps just the newest sample. Sampling slows from
+150 ms to 1.2 s between reads when the image is unchanged and stops during review, pause and idle.
+These extra frames stay in memory on the desktop. Model requests still use the configured backend's
+normal streaming connection. The Responses adapter removes earlier images and compacts older control lists.
+
+Each observation has a frame number and a timestamp. The ordered input worker checks the source frame,
+window identity and geometry before clicking. With an image it also checks for substantial visual changes
+near the target. A failed check drops the remaining batch and reports the failure so the agent can look
+again. Animation can trigger a retry, and small changes or a switch just after validation can escape detection.
+Cursor speed is independent of model speed. Task active time in the log excludes pauses and approval waits.
+
+For sensitive work, enable **Restrict tasks to the first window** in Settings before starting a task.
+This starts a fresh conversation for each task, disables screenshots, app launches and instant commands,
+and checks live focus before input. It needs a stable native window ID (on GNOME Wayland, use the helper).
+It cannot sandbox an application or prevent its own shortcuts, links or scripts from affecting other apps.
+Keep reviewing sensitive actions. Press **Esc** twice with the command bar focused to stop a task.
+
 ## Voice
 
 On GNOME, **Ctrl+Alt+Space** opens Waterfall and starts listening when hands-free mode is enabled.
@@ -123,13 +143,19 @@ Click the microphone on the command bar, or press **Ctrl+Alt+V** (added by `wate
 `waterfall voice`), and say what you want. A short pause sends it; Waterfall then does it. Turn on "Speak
 replies" in Settings to hear its answers.
 
+In **Auto** hands-free mode with a local Vosk model, instant commands enabled and no wake word,
+Waterfall tries recognized shortcuts and unique installed app names locally first. Other speech can
+go to OpenAI with the buffered beginning of the request. Local recognition can delay that fallback by
+up to roughly 2.5 seconds. If the microphone queue overflows, Waterfall skips the interrupted phrase
+until the next pause. Repeat the command after a pause if this happens.
+
 Settings → Voice picks the engine:
 
 - **OpenAI realtime** (chosen automatically when an OpenAI API key is set): your speech is streamed to OpenAI's
   Realtime transcription, starting with `gpt-live-transcribe`, while listening. Hands-free mode reuses
   the transcription connection between commands. Replies are read with OpenAI's
   `gpt-4o-mini-tts`. Billed per minute of audio by OpenAI. Needs `pip install -e .[voice]`.
-- **Offline (Vosk)**: nothing leaves the machine. `pip install -e .[voice]`, then unzip a
+- **Offline (Vosk)** keeps speech recognition local. The selected task model may still receive text and screens. `pip install -e .[voice]`, then unzip a
   [Vosk model](https://alphacephei.com/vosk/models) (e.g. `vosk-model-small-en-us-0.15`, 40 MB) into
   `~/.local/share/waterfall/vosk-model/` or choose its folder in Settings. Replies use `spd-say` / `espeak-ng`
   (Linux) or the built-in Windows voice.

@@ -119,6 +119,9 @@ class ScreenObservation:
     timestamp: float = field(default_factory=time.time)
     # Notes from the perception layer for the model (e.g. "window position estimated").
     notes: List[str] = field(default_factory=list)
+    frame_id: int = 0
+    window_id: object = None
+    window_frame: Optional[Rect] = None
 
     @property
     def focused_element(self) -> Optional[UIElementInfo]:
@@ -249,7 +252,7 @@ def layer_headers(elements: Sequence[UIElementInfo]) -> List[str]:
 def format_screen(obs: ScreenObservation, feedback: Sequence[str] = (), app_note: Optional[str] = None) -> str:
     """The full `<screen>` block."""
     out: List[str] = []
-    out.append(f'<screen time="{time.strftime("%H:%M:%S", time.localtime(obs.timestamp))}">')
+    out.append(f'<screen time="{time.strftime("%H:%M:%S", time.localtime(obs.timestamp))}.{int(obs.timestamp * 1000) % 1000:03d}" frame="{obs.frame_id}">')
     header = f"app: {clean(obs.app_name, 60)}"
     if obs.window_title:
         header += f'  window: "{clean(obs.window_title, 80)}"'
@@ -291,8 +294,10 @@ def format_screen(obs: ScreenObservation, feedback: Sequence[str] = (), app_note
 
 def fingerprint(obs: ScreenObservation) -> Optional[int]:
     """A hash of what an observation shows, to notice that commands changed nothing. None when the screen
-    has too few elements to tell."""
+    has too few elements and no image."""
     if not obs.accessibility_available or len(obs.elements) < 3:
+        if obs.screenshot_jpeg:
+            return int.from_bytes(hashlib.blake2b(obs.screenshot_jpeg, digest_size=8).digest(), "big")
         return None
     h = hashlib.blake2b(digest_size=8)
 
