@@ -493,11 +493,6 @@ class CommandBar(QWidget):
         self.listening = on
         self._refresh()
 
-    def set_live_transcript(self, text: Optional[str]) -> None:
-        if text is not None:
-            self.field.setText(text)
-            self.field.end(False)
-
     def set_setup_hint(self, hint: Optional[str]) -> None:
         self.setup_hint = hint
         self._refresh()
@@ -717,7 +712,9 @@ class CommandBar(QWidget):
         # While steering with an empty field, the field stays narrow so the headline keeps its room.
         compact = s == "steering" and not self.field.text()
         self.field.setMaximumWidth(170 if compact else 16777215)
-        if busy:
+        if self.listening:
+            self.field.setPlaceholderText("Listening…")
+        elif busy:
             self.field.setPlaceholderText("Steer · Esc Esc stops" if compact else
                                           "Tell it something else, or Esc twice to stop")
         else:

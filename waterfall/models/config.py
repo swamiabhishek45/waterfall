@@ -355,11 +355,14 @@ class ModelPreset:
                     base_url: Optional[str] = None) -> HTTPModelConfig:
         model = model if model is not None else self.default_model
         base = base_url or self.base_url
+        effort = effort_start(model, self.reasoning_effort, base)
+        if self.id == "openai" and model == "gpt-6.1-terra":
+            effort = "none"
         return HTTPModelConfig(
             backend=self.backend, base_url=base, model=model,
             api_key="" if self.backend == BACKEND_OLLAMA else api_key, system_prompt=system_prompt,
             api_key_header=self.key_header,
-            reasoning_effort=effort_start(model, self.reasoning_effort, base),
+            reasoning_effort=effort,
             sends_images=not self.is_text_only(model), extra_headers=dict(self.extra_headers),
             use_responses=self.use_responses)
 

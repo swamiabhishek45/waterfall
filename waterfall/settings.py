@@ -27,7 +27,7 @@ QUIET_INSTRUCTIONS = (
     "narration of what you're doing, no confirmation that you did it. Use `say` only when you are blocked and "
     "need something from the user (one short sentence), or when the user explicitly asked a question that needs "
     "a spoken answer.")
-VOICE_ENGINES = {"auto": "Automatic (OpenAI if its key is set, else offline)", "openai": "OpenAI realtime",
+VOICE_ENGINES = {"auto": "Automatic (local shortcuts with Vosk, OpenAI for other speech when available)", "openai": "OpenAI realtime",
                  "vosk": "Offline (Vosk)"}
 IMAGE_MODES = {"automatic": "Automatic (if the model reads images)", "always": "Always send", "never": "Never (text only)"}
 CLAUDE_MODELS = [("haiku", "Fastest", "Claude Haiku 5.5 — lowest latency"),

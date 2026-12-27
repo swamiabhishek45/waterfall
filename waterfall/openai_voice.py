@@ -24,7 +24,8 @@ from typing import Callable, List, Optional
 log = logging.getLogger("waterfall.openai_voice")
 
 RATE = 24000
-CHUNK_BYTES = RATE * 2 // 10  # 100 ms
+CHUNK_MS = 50
+CHUNK_BYTES = RATE * 2 * CHUNK_MS // 1000
 REALTIME_URL = "wss://api.openai.com/v1/realtime?intent=transcription"
 # Streaming models first (words arrive during speech); then models that transcribe on commit.
 TRANSCRIBE_MODELS = ("gpt-live-transcribe", "gpt-realtime-whisper", "gpt-transcribe",
@@ -83,7 +84,7 @@ async def connect_transcriber(api_key: str, model_hint: Optional[str] = None, la
 def recorder_command(rate: int = RATE) -> Optional[List[str]]:
     if not sys.platform.startswith("linux"):
         return None
-    for cmd in (["pw-record", "--rate", str(rate), "--channels", "1", "--format", "s16", "-"],
+    for cmd in (["pw-record", "--latency", "25ms", "--rate", str(rate), "--channels", "1", "--format", "s16", "-"],
                 ["arecord", "-q", "-f", "S16_LE", "-r", str(rate), "-c", "1", "-t", "raw"]):
         if shutil.which(cmd[0]):
             return cmd
@@ -120,7 +121,7 @@ def _rms(data: bytes) -> float:
 
 
 class SpeechGate:
-    """Decides when the user started and stopped talking, from 100 ms chunk levels. The noise floor adapts
+    """Decides when the user started and stopped talking, from microphone levels. The noise floor adapts
     to the room so a fan or hum doesn't count as speech."""
 
     def __init__(self, commit_pause: float):
@@ -144,7 +145,7 @@ class SpeechGate:
         if loud:
             self.speech_ms += ms
             self.silence_ms = 0
-            if self.speech_ms >= 200:
+            if self.speech_ms >= 150:
                 self.speaking = self.heard = True
         else:
             if not self.heard:
@@ -166,7 +167,7 @@ class RealtimeListener:
         self.on_commit = on_commit
         self.on_level = on_level
         self.on_error = on_error
-        self.commit_pause = max(0.4, commit_pause)
+        self.commit_pause = max(0.25, commit_pause)
         self.language = language
         self._thread: Optional[threading.Thread] = None
         self._stop = threading.Event()

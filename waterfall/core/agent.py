@@ -439,7 +439,11 @@ class AgentController:
     def _start_task(self, instruction: str, allow_instant: bool = True) -> None:
         current = self.settings()
         if allow_instant and current.instant_commands:
-            acts = instant.instant_actions(instruction, self.frontmost_id(), self.frontmost_is_self(),
+            # Only keyboard shortcuts depend on the active application.
+            text = instant.normalized(instruction)
+            contextual = text in instant.GLOBAL_SHORTCUTS or text in instant.TAB_SHORTCUTS or text in instant.BROWSER_SHORTCUTS
+            acts = instant.instant_actions(instruction, self.frontmost_id() if contextual else None,
+                                           self.frontmost_is_self() if contextual else False,
                                            self._last_instant_scroll, time.monotonic())
             if acts:
                 self._run_instant(acts, instruction)

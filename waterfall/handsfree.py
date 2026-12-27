@@ -8,6 +8,7 @@ Transcribers: OpenAI Realtime (words stream in while speaking) or Vosk (offline)
 """
 from __future__ import annotations
 
+import array
 import asyncio
 import base64
 import collections
@@ -19,11 +20,11 @@ import threading
 import time
 from typing import Callable, List, Optional
 
-from .openai_voice import CHUNK_BYTES, RATE, SpeechGate, _rms, connect_transcriber, recorder_command
+from .openai_voice import CHUNK_BYTES, CHUNK_MS, RATE, SpeechGate, _rms, connect_transcriber, recorder_command
 
 log = logging.getLogger("waterfall.handsfree")
 
-PREROLL_CHUNKS = 6         # 0.6 s of audio before speech was detected, so the first word isn't clipped
+PREROLL_CHUNKS = 400 // CHUNK_MS  # Include the start of the first word.
 MAX_UTTERANCE = 40.0
 ECHO_TAIL = 0.7            # keep ignoring the mic this long after Waterfall stops speaking
 
@@ -107,6 +108,7 @@ class _OpenAIUtterance:
         self.error: Optional[str] = None
         self._recv: Optional[asyncio.Task] = None
         self.opened_at = 0.0
+        self.first_audio_at = None
 
     @property
     def alive(self) -> bool:
@@ -129,6 +131,9 @@ class _OpenAIUtterance:
                 if item and item not in self.order and t.startswith("conversation.item.input_audio_transcription"):
                     self.order.append(item)
                 if t == "conversation.item.input_audio_transcription.delta":
+                    if not self.parts and self.first_audio_at:
+                        log.info("Voice first transcript delta %.0f ms after audio upload began",
+                                 (time.monotonic() - self.first_audio_at) * 1000)
                     self.parts[item] = self.parts.get(item, "") + (ev.get("delta") or "")
                     self.on_partial(self.text())
                 elif t == "conversation.item.input_audio_transcription.completed":
@@ -151,6 +156,8 @@ class _OpenAIUtterance:
                 self.done.set()
 
     async def append(self, chunk: bytes) -> None:
+        if self.first_audio_at is None:
+            self.first_audio_at = time.monotonic()
         await self.ws.send(json.dumps({"type": "input_audio_buffer.append", "audio": base64.b64encode(chunk).decode()}))
 
     async def finish(self) -> str:
@@ -160,9 +167,18 @@ class _OpenAIUtterance:
             await asyncio.wait_for(self.done.wait(), 8)
             if self.error:
                 raise RuntimeError(self.error)
-            return clean_transcript(" ".join(self.completed.get(item, "") for item in self.order))
-        finally:
+            text = clean_transcript(" ".join(self.completed.get(item, "") for item in self.order))
+        except (Exception, asyncio.CancelledError):
             self.close_soon()
+            raise
+        # Each committed turn has its own item. Keep the socket and discard only that turn.
+        self.order.clear()
+        self.parts.clear()
+        self.completed.clear()
+        self.done.clear()
+        self.committed = False
+        self.first_audio_at = None
+        return text
 
     async def close(self) -> None:
         if self._recv is not None:
@@ -180,6 +196,60 @@ class _OpenAIUtterance:
         task.add_done_callback(_BACKGROUND.discard)
 
 
+class MicrophoneFilter:
+    """Remove DC and persistent mains interference before measuring speech levels."""
+
+    def __init__(self):
+        self.period = [0.0] * (RATE // 50)
+        self.offset = 0
+        self.previous = 0
+        self.recovery_ms = 0
+        self.highpass = 0.0
+
+    def process(self, data: bytes) -> bytes:
+        samples = array.array("h", data)
+        if not samples:
+            return data
+        # The analog input can start pinned to one rail while the device wakes.
+        if abs(sum(samples)) > 30000 * len(samples):
+            self.recovery_ms = 200
+            self.previous = samples[-1]
+            self.highpass = 0.0
+            return bytes(len(data))
+        adaptation = 0.35 if self.recovery_ms else 0.08
+        for i, sample in enumerate(samples):
+            self.highpass = 0.98 * (self.highpass + sample - self.previous)
+            self.previous = sample
+            residual = self.highpass - self.period[self.offset]
+            self.period[self.offset] += adaptation * residual
+            self.offset = (self.offset + 1) % len(self.period)
+            samples[i] = max(-32768, min(32767, round(residual)))
+        if self.recovery_ms:
+            self.recovery_ms = max(0, self.recovery_ms - CHUNK_MS)
+            return bytes(len(data))
+        return samples.tobytes()
+
+
+# Only complete local commands may bypass cloud transcription. Use the full
+# vocabulary so unrelated speech isn't forced into the nearest command.
+LOCAL_COMMANDS = {"stop", "scroll up", "scroll down", "page up", "page down", "zoom in", "zoom out",
+                  "next tab", "previous tab", "new tab", "open a new tab", "open new tab"}
+
+
+LOCAL_STARTS = {phrase.split()[0] for phrase in LOCAL_COMMANDS} | {
+    "open", "launch", "start", "switch", "please", "can", "could", "hey", "waterfall",
+}
+
+
+def local_command(text: str, apps: set[str]) -> bool:
+    from .core.instant import normalized
+    command = normalized(text)
+    if command in LOCAL_COMMANDS:
+        return True
+    return any(command.startswith(verb) and command[len(verb):] in apps
+               for verb in ("open ", "launch ", "start ", "switch to "))
+
+
 class _VoskUtterance:
     alive = True
     opened_at = float("inf")
@@ -189,6 +259,7 @@ class _VoskUtterance:
         self.rec = vosk.KaldiRecognizer(model, RATE)
         self.on_partial = on_partial
         self.text_so_far = ""
+        self.partial = ""
 
     async def open(self) -> None:
         return None
@@ -202,7 +273,8 @@ class _VoskUtterance:
         else:
             partial = json.loads(self.rec.PartialResult()).get("partial", "")
             if partial:
-                self.on_partial((self.text_so_far + " " + partial).strip())
+                self.partial = (self.text_so_far + " " + partial).strip()
+                self.on_partial(self.partial)
 
     async def finish(self) -> str:
         final = json.loads(self.rec.FinalResult()).get("text", "")
@@ -218,8 +290,10 @@ class HandsFreeListener:
     def __init__(self, engine: str, api_key_fn: Callable[[], str], vosk_model_path: Optional[str],
                  on_utterance: Callable[[str], None], on_partial: Callable[[str], None],
                  on_speaking: Callable[[bool], None], on_error: Callable[[str], None],
-                 muted: Callable[[], bool], commit_pause: float = 0.8):
+                 muted: Callable[[], bool], commit_pause: float = 0.8,
+                 local_apps: Optional[Callable[[], set[str]]] = None):
         self.engine = engine
+        self.local_apps = local_apps
         self.api_key_fn = api_key_fn
         self.vosk_model_path = vosk_model_path
         self.on_utterance = on_utterance
@@ -227,7 +301,7 @@ class HandsFreeListener:
         self.on_speaking = on_speaking
         self.on_error = on_error
         self.muted = muted
-        self.commit_pause = max(0.3, commit_pause)
+        self.commit_pause = max(0.25, commit_pause)
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._vosk_model = None
@@ -292,6 +366,12 @@ class HandsFreeListener:
 
     # MARK: Loop
 
+    def _local_setup(self):
+        import vosk
+        vosk.SetLogLevel(-1)
+        self._vosk_model = vosk.Model(self.vosk_model_path)
+        return self.local_apps()
+
     def _new_utterance(self):
         if self.engine == "openai":
             return _OpenAIUtterance(self.api_key_fn(), self._model_hint, self.on_partial)
@@ -305,7 +385,9 @@ class HandsFreeListener:
 
     async def _prepare(self):
         utt = self._new_utterance()
+        started = time.monotonic()
         await utt.open()
+        log.info("Voice connection ready in %.0f ms", (time.monotonic() - started) * 1000)
         if getattr(utt, "model", None):
             self._model_hint = utt.model
         return utt
@@ -313,12 +395,26 @@ class HandsFreeListener:
     async def _main(self) -> None:
         stop_mic = None
         failures = 0
-        warm: Optional[asyncio.Task] = None
+        warm: Optional[asyncio.Future] = None
         retry_at = 0.0
         try:
             mic: "queue.Queue" = queue.Queue()
             stop_mic = self._start_mic(mic)
             loop = asyncio.get_running_loop()
+            audio_filter = MicrophoneFilter()
+            apps = None
+            if self.engine == "openai" and self.local_apps and self.vosk_model_path:
+                warm = asyncio.create_task(self._prepare())
+                try:
+                    apps = await asyncio.to_thread(self._local_setup)
+                    log.info("Local command recognition ready")
+                except Exception as error:
+                    log.warning("Local recognition unavailable (%s), using configured service", type(error).__name__)
+            def partial(text):
+                if local_command(text, apps):
+                    self.on_partial(text)
+
+            buffered = []
             preroll: collections.deque = collections.deque(maxlen=PREROLL_CHUNKS)
             gate = SpeechGate(self.commit_pause)
             utt = None
@@ -354,9 +450,10 @@ class HandsFreeListener:
                     gate = SpeechGate(self.commit_pause)
                     gate.floor = floor
                     continue
+                data = audio_filter.process(data)
                 level = _rms(data)
                 was_heard = gate.heard
-                ended = gate.feed(level)
+                ended = gate.feed(level, CHUNK_MS)
                 if utt is None:
                     preroll.append(data)
                     if gate.heard and not was_heard:
@@ -364,10 +461,14 @@ class HandsFreeListener:
                         self.on_speaking(True)
                         spoken_at = now
                         try:
-                            task, warm = warm, None
-                            utt = await task if task is not None else await self._prepare()  # usually ready
-                            if not utt.alive:
-                                utt = await self._prepare()
+                            if apps is not None:
+                                buffered = list(preroll)
+                                utt = _VoskUtterance(self._vosk_model, partial)
+                            else:
+                                task, warm = warm, None
+                                utt = await task if task is not None else await self._prepare()
+                                if not utt.alive:
+                                    utt = await self._prepare()
                             for c in preroll:
                                 await utt.append(c)
                             preroll.clear()
@@ -383,6 +484,40 @@ class HandsFreeListener:
                             self.on_error(f"Couldn't reach the speech service ({e}); still listening")
                     continue
                 await utt.append(data)
+                if apps is not None and isinstance(utt, _VoskUtterance):
+                    buffered.append(data)
+                    # Once the first word rules out a shortcut, stream the buffered lead-in.
+                    first = utt.partial.split(maxsplit=1)[0] if utt.partial else ""
+                    longer_request = first and first not in LOCAL_STARTS
+                    if ended or longer_request or len(buffered) * CHUNK_MS >= 2500:
+                        local_text = await utt.finish()
+                        if ended and local_command(local_text, apps):
+                            self.on_speaking(False)
+                            if not self._stop.is_set():
+                                self.on_utterance(local_text)
+                            log.info("Voice command recognized locally")
+                            utt = None
+                            buffered.clear()
+                            floor = gate.floor
+                            gate = SpeechGate(self.commit_pause)
+                            gate.floor = floor
+                            continue
+                        task, warm = warm, None
+                        try:
+                            utt = await task if task is not None else await self._prepare()
+                            if not utt.alive:
+                                utt = await self._prepare()
+                            for chunk in buffered:
+                                await utt.append(chunk)
+                        except Exception as error:
+                            log.warning("Voice fallback failed: %s", type(error).__name__)
+                            self.on_error("Cloud transcription unavailable. Local commands are still active.")
+                            self.on_speaking(False)
+                            utt = None
+                            gate = SpeechGate(self.commit_pause)
+                            continue
+                        finally:
+                            buffered.clear()
                 if ended or now - spoken_at > MAX_UTTERANCE:
                     current, utt = utt, None
                     floor = gate.floor
@@ -390,6 +525,11 @@ class HandsFreeListener:
                     gate.floor = floor
                     try:
                         text = await current.finish()
+                        if self.engine == "openai":
+                            warm = loop.create_future()
+                            warm.set_result(current)
+                        log.info("Voice final transcript %.0f ms after commit, silence threshold %.0f ms",
+                                 (time.monotonic() - now) * 1000, self.commit_pause * 1000)
                     except Exception as e:  # noqa: BLE001
                         log.warning("transcription failed: %s", e)
                         text = ""

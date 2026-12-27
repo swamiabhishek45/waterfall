@@ -29,7 +29,7 @@ def test_openai_responses_request_and_compatible_chat():
     assert httpx.Headers(request.headers)["authorization"] == "Bearer test-key"
     assert body["store"] is False
     assert body["instructions"] == "Desktop instructions"
-    assert body["reasoning"] == {"effort": "low"}
+    assert body["reasoning"] == {"effort": "none"}
     assert body["input"][1] == {"role": "assistant", "content": "look"}
     assert body["input"][2]["content"] == [
         {"type": "input_image", "image_url": "data:image/jpeg;base64,anBlZw==", "detail": "auto"},
@@ -160,7 +160,11 @@ def test_handsfree_submits_the_final_transcript(monkeypatch):
     async def run():
         utterance = handsfree._OpenAIUtterance("test-key", None, partials.append)
         await utterance.open()
-        return await utterance.finish()
+        first = await utterance.finish()
+        assert utterance.alive and not utterance.text()
+        assert await utterance.finish() == first
+        await utterance.close()
+        return first
 
     assert asyncio.run(run()) == "open Files and show Downloads"
     assert partials == ["open files"]

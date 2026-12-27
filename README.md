@@ -113,10 +113,11 @@ Logs: `~/.local/share/waterfall/waterfall.log` (Linux), `%LOCALAPPDATA%\waterfal
 
 On GNOME, **Ctrl+Alt+Space** opens Waterfall and starts listening when hands-free mode is enabled.
 Press the same shortcut again, or click **×**, to quit and release the microphone. In hands-free mode,
-say “open Calculator”, “scroll down”, “scroll up”, “page down”, “page up”, or “stop” to act as the live
-transcript arrives. App launches use an exact match against installed apps. Other instructions submit
-after a short pause. You can still say “go now” to submit one before the pause. Model-driven actions
-take time to plan.
+say “open Calculator”, “scroll down”, “page up”, “zoom in”, “next tab”, “new tab”, or “stop” to act
+as words arrive. App launches use an exact match against installed apps. The microphone also supports
+these commands in single-command mode. Spoken instructions stay out of the text field and chat history.
+Other instructions submit after a short pause. You can still say “go now” to submit one before the pause.
+The application log reports connection, transcription, screen observation and model response timings.
 
 Click the microphone on the command bar, or press **Ctrl+Alt+V** (added by `waterfall setup`; the command is
 `waterfall voice`), and say what you want. A short pause sends it; Waterfall then does it. Turn on "Speak
@@ -125,8 +126,8 @@ replies" in Settings to hear its answers.
 Settings → Voice picks the engine:
 
 - **OpenAI realtime** (chosen automatically when an OpenAI API key is set): your speech is streamed to OpenAI's
-  Realtime transcription, starting with `gpt-live-transcribe`, while listening. Words appear while you talk.
-  Waterfall submits the final transcript after you finish speaking. Replies are read with OpenAI's
+  Realtime transcription, starting with `gpt-live-transcribe`, while listening. Hands-free mode reuses
+  the transcription connection between commands. Replies are read with OpenAI's
   `gpt-4o-mini-tts`. Billed per minute of audio by OpenAI. Needs `pip install -e .[voice]`.
 - **Offline (Vosk)**: nothing leaves the machine. `pip install -e .[voice]`, then unzip a
   [Vosk model](https://alphacephei.com/vosk/models) (e.g. `vosk-model-small-en-us-0.15`, 40 MB) into

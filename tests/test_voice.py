@@ -92,3 +92,54 @@ def test_live_voice_opens_exact_installed_app_once():
     app._dispatch_voice.assert_called_once_with("Open Calculator")
     WaterfallApp._heard(app, "Open Calculator, please.")
     app._dispatch_voice.assert_called_once_with("Open Calculator")
+
+
+def test_speech_leaves_the_input_and_chat_history_alone():
+    from unittest.mock import Mock
+    from waterfall.app import WaterfallApp
+
+    app = Mock()
+    app.settings.voice_wake_word = ""
+    app.bar.confirmation = None
+    app.bar.phase = "idle"
+    app._live_command = ""
+    app._dispatch_voice = lambda text: WaterfallApp._dispatch_voice(app, text)
+    WaterfallApp._voice_partial(app, "Scroll down")
+    WaterfallApp._heard(app, "Scroll down.")
+    app._submit.assert_called_once_with("Scroll down", voice=True)
+    assert not app.bar.method_calls
+    app._voice_task = True
+    WaterfallApp._on_activity(app, "Scroll down")
+    app.bar.set_activity.assert_called_once_with("Working…")
+
+
+def test_local_commands_require_complete_name():
+    from waterfall.handsfree import local_command
+    apps = {"calculator", "google chrome"}
+    assert local_command("open calculator", apps)
+    assert local_command("scroll down", apps)
+    assert not local_command("open calc", apps)
+    assert not local_command("open calculator and add five", apps)
+    assert not local_command("delete files", apps)
+
+
+def test_microphone_filter_recovers_from_startup_and_hum():
+    import array
+    import math
+    from waterfall.handsfree import MicrophoneFilter
+    from waterfall.openai_voice import CHUNK_BYTES, CHUNK_MS, RATE, _rms
+
+    audio_filter = MicrophoneFilter()
+    gate = SpeechGate(.3)
+    count = CHUNK_BYTES // 2
+    clipped = array.array("h", [32767] * count).tobytes()
+    assert _rms(audio_filter.process(clipped)) == 0
+    for frame in range(40):
+        def sample(i):
+            t = (frame * count + i) / RATE
+            return int(4500 * math.sin(2 * math.pi * 50 * t))
+        data = array.array("h", (sample(i) for i in range(count))).tobytes()
+        level = _rms(audio_filter.process(data))
+        gate.feed(level, CHUNK_MS)
+    assert level < 100
+    assert not gate.heard

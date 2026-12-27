@@ -379,6 +379,7 @@ class WaterfallApp:
         self.handsfree = None
         self._handsfree_paused = False
         self._live_command = ""
+        self._voice_task = False
         self._closing = False
         self._build_agent()
         self._build_ui()
@@ -452,7 +453,7 @@ class WaterfallApp:
 
         b = self.bridge
         b.phase.connect(self._on_phase)
-        b.activity.connect(self.bar.set_activity)
+        b.activity.connect(self._on_activity)
         b.said.connect(self._on_said)
         b.error.connect(lambda t: self.bar.append("error", t))
         b.ask.connect(self._on_ask)
@@ -536,12 +537,17 @@ class WaterfallApp:
     def _bar_focus_changed(self, key: bool):
         self.host.bar_is_key = key
 
-    def _submit(self, text: str):
+    def _submit(self, text: str, *, voice: bool = False):
         problem = setup_problem(self.settings, self.keys)
         if problem:
             self.bar.append("error", problem)
             return
+        self._voice_task = voice
         self.agent_thread.call(self.agent.submit, text)
+
+    def _on_activity(self, text):
+        # Action descriptions can include dictated text or the full app command.
+        self.bar.set_activity("Working…" if self._voice_task and text else text)
 
     def _on_phase(self, phase: str, error):
         self.bar.set_phase(phase, error)
@@ -552,7 +558,6 @@ class WaterfallApp:
 
     def _on_said(self, text: str):
         if self.settings.quiet:
-            log.info("quiet mode, not shown: %s", text[:200])
             return
         self.bar.append("agent", text)
         if self.settings.speak_replies:
@@ -564,6 +569,8 @@ class WaterfallApp:
             self.bar.show_bar(False)
 
     def _on_metrics(self, m: TurnMetrics):
+        log.info("Model timing (ms) screen=%s settle=%s first_token=%s first_command=%s stream_total=%s",
+                 m.perception_ms, m.settle_ms, m.first_token_ms, m.first_action_ms, m.turn_ms)
         parts = []
         if m.first_action_ms is not None:
             parts.append(f"first action {m.first_action_ms / 1000:.1f} s")
@@ -751,16 +758,16 @@ class WaterfallApp:
         if self.speaker is not None:
             self.speaker.stop()  # don't transcribe our own voice
 
+        self._live_command = ""
+
         def commit(text):
             def apply():
                 self.bar.set_listening(False)
-                self.bar.field.clear()
-                self.bar.append("user", text, is_steer=self.bar.phase in Phase.BUSY)
-                self._submit(text)
+                self._heard(text, handsfree=False)
             self._voice_callback(apply)
 
         callbacks = dict(
-            on_partial=lambda t: self._voice_callback(lambda: self.bar.set_live_transcript(t)),
+            on_partial=lambda t: self._voice_callback(lambda: self._voice_partial(t, handsfree=False)),
             on_commit=commit,
             on_level=lambda _lvl: None,
             on_error=lambda e: self._voice_callback(lambda: (self.bar.set_listening(False), self.bar.append("error", e))),
@@ -776,6 +783,13 @@ class WaterfallApp:
         self.agent_thread.call(self._prewarm)
 
     # MARK: Hands-free
+
+    def _local_app_names(self):
+        from collections import Counter
+        counts = Counter(key for app in self.desktop.installed_apps() for key in set(app.keys))
+        names = {key for key, count in counts.items() if count == 1}
+        names.update(alias for alias, name in ALIASES.items() if normalize(name) in names)
+        return names
 
     def _apply_handsfree(self):
         """Starts or stops hands-free listening to match the setting (Qt thread)."""
@@ -794,7 +808,9 @@ class WaterfallApp:
                 on_speaking=lambda on: self._voice_callback(lambda: self._user_speaking(on)),
                 on_error=lambda e: self._voice_callback(lambda: self._handsfree_error(e)),
                 muted=lambda: self.speaker is not None and getattr(self.speaker, "is_speaking", False),
-                commit_pause=self.settings.voice_commit_pause)
+                commit_pause=self.settings.voice_commit_pause,
+                local_apps=self._local_app_names if self.settings.instant_commands and
+                not self.settings.voice_wake_word and self.settings.voice_engine == "auto" else None)
             self.handsfree.start()
         elif not want and running:
             self.handsfree.stop()
@@ -817,13 +833,10 @@ class WaterfallApp:
         if on and self.speaker is not None:
             self.speaker.stop()
         self.bar.set_listening(on)
-        if not on and self.bar.field.text() and not self.bar.panel_is_key:
-            self.bar.field.clear()
 
-    def _voice_partial(self, text: str):
+    def _voice_partial(self, text: str, handsfree: bool = True):
         from .handsfree import strip_wake_word
-        self.bar.set_live_transcript(text)
-        said = strip_wake_word(text, self.settings.voice_wake_word)
+        said = strip_wake_word(text, self.settings.voice_wake_word) if handsfree else text
         if not said or self._live_command or self.bar.confirmation is not None:
             return
         command = said.strip().lower().rstrip(".,!?")
@@ -835,10 +848,11 @@ class WaterfallApp:
         if command == "stop" or (self.settings.instant_commands and self.bar.phase not in Phase.BUSY
                                  and self._can_dispatch_live(command)):
             self._live_command = command
-            self._dispatch_voice(said)
+            self._dispatch_voice(said.strip().rstrip(".,!?"))
 
     def _can_dispatch_live(self, command: str) -> bool:
-        if command in ("scroll up", "scroll down", "page up", "page down"):
+        if command in ("scroll up", "scroll down", "page up", "page down", "zoom in", "zoom out",
+                       "next tab", "previous tab", "new tab", "open a new tab", "open new tab"):
             return True
         actions = instant_actions(command)
         if not actions or not isinstance(actions[0], Open):
@@ -849,11 +863,10 @@ class WaterfallApp:
         matches = [app for app in self.desktop.installed_apps() if key in app.keys or alias in app.keys]
         return len(matches) == 1
 
-    def _heard(self, text: str):
-        """A sentence from hands-free listening (Qt thread)."""
+    def _heard(self, text: str, handsfree: bool = True):
+        """A finished voice instruction (Qt thread)."""
         from .handsfree import strip_wake_word
-        said = strip_wake_word(text, self.settings.voice_wake_word)
-        self.bar.field.clear()
+        said = strip_wake_word(text, self.settings.voice_wake_word) if handsfree else text
         if said is None or not said.strip():
             return
         if self._live_command:
@@ -874,16 +887,13 @@ class WaterfallApp:
         if self.bar.confirmation is not None:
             answer = confirmation_reply(said)
             if answer is not None:
-                self.bar.append("user", said, is_steer=True)
                 self.agent_thread.call(self.ui.answer, answer)
                 return
         if is_stop_command(said):
             if self.bar.phase in Phase.BUSY:
-                self.bar.append("user", said, is_steer=True)
                 self.agent_thread.call(self.agent.stop)
             return
-        self.bar.append("user", said, is_steer=self.bar.phase in Phase.BUSY)
-        self._submit(said)
+        self._submit(said, voice=True)
 
     # MARK: IPC (`waterfall toggle`, `waterfall stop`)
 
